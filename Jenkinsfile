@@ -62,15 +62,13 @@ pipeline {
 
   stages {
 
-    stage('Checkout dev') {
-      steps {
-        // Uses the SCM configured on the Jenkins job (the DEV repo).
-        // If you parameterize the branch, make sure the job SCM uses ${DEV_BRANCH}.
-        checkout scm
-        sh 'git rev-parse HEAD > .git_sha && echo "Commit under test: $(cat .git_sha)"'
-      }
+   stage('Checkout dev') {
+     steps {
+       git url: 'https://github.com/Renzel025/lark-ops-ai-dev.git',
+         branch: "${params.DEV_BRANCH}"
+     sh 'git rev-parse HEAD > .git_sha && echo "Commit under test: $(cat .git_sha)"'
     }
-
+ }
     stage('Setup python') {
       steps {
         sh '''
