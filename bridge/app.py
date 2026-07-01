@@ -163,6 +163,17 @@ def _jenkins_auth() -> Tuple[str, str]:
     return (JENKINS_USER, JENKINS_TOKEN)
 
 
+def _job_path() -> str:
+    """
+    Build the job path, supporting nested folders. JENKINS_JOB may be a single name
+    ("lark-ops-promote") or a folder path ("DEVOPS_CP/BOT_UPGRADE/p1p0_bot_update",
+    optionally with the literal "job" separators already in it). Each real segment is
+    prefixed with "job/" and URL-encoded individually.
+    """
+    segs = [s for s in JENKINS_JOB.strip("/").split("/") if s and s != "job"]
+    return "/".join("job/" + quote(s) for s in segs)
+
+
 def _jenkins_crumb() -> Dict[str, str]:
     """Best-effort CSRF crumb. API-token auth usually bypasses CSRF, so ignore failures."""
     try:
@@ -179,7 +190,7 @@ def trigger_build(params: Dict[str, str]) -> Tuple[bool, str]:
     """POST buildWithParameters. Returns (ok, queue_url_or_error)."""
     if not (JENKINS_URL and JENKINS_USER and JENKINS_TOKEN):
         return False, "Jenkins is not configured (JENKINS_URL/USER/TOKEN)."
-    url = f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/buildWithParameters"
+    url = f"{JENKINS_URL}/{_job_path()}/buildWithParameters"
     try:
         r = _HTTP.post(url, params=params, auth=_jenkins_auth(),
                        headers=_jenkins_crumb(), timeout=_TIMEOUT)
@@ -193,7 +204,7 @@ def trigger_build(params: Dict[str, str]) -> Tuple[bool, str]:
 def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str:
     """Poll a queue item until Jenkins assigns a build number; return the build URL."""
     if not queue_url:
-        return f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/"
+        return f"{JENKINS_URL}/{_job_path()}/"
     api = queue_url.rstrip("/") + "/api/json"
     for _ in range(tries):
         try:
@@ -205,14 +216,14 @@ def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str
         except Exception:
             pass
         time.sleep(delay)
-    return f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/"
+    return f"{JENKINS_URL}/{_job_path()}/"
 
 
 def last_build_status() -> str:
     if not (JENKINS_URL and JENKINS_USER and JENKINS_TOKEN):
         return "Jenkins is not configured."
     try:
-        r = _HTTP.get(f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/lastBuild/api/json",
+        r = _HTTP.get(f"{JENKINS_URL}/{_job_path()}/lastBuild/api/json",
                       auth=_jenkins_auth(), timeout=_TIMEOUT)
         if not r.ok:
             return f"Could not read status (HTTP {r.status_code})."
