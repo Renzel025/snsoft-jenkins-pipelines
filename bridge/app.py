@@ -1,0 +1,388 @@
+"""
+lark-jenkins bridge
+===================
+A tiny standalone service: you type a command in a Lark group chat, this service
+triggers the Jenkins pipeline (the `Jenkinsfile` in this repo) and replies to the
+group with the build link/status.
+
+Flow:
+    You in Lark group ──► Lark Event Subscription ──► /lark/webhook (this service)
+                                                        │
+                                                        ▼
+                        POST {JENKINS_URL}/job/{JOB}/buildWithParameters  (API token)
+                                                        │
+                                                        ▼
+                            reply to the same group: "🚀 Build #42: <link>"
+
+This runs on the BOT server (not the Jenkins server). It only makes an outbound
+HTTPS call to the public Jenkins REST API. Nothing is installed on Jenkins.
+
+Commands (default prefix "/"):
+    /promote [branch] [key=value ...]   trigger the pipeline
+    /status                             last build result of the job
+    /help                               list commands
+
+Authorization: only chat_ids in ALLOWED_CHAT_IDS (and, if set, open_ids in
+ALLOWED_OPEN_IDS) may trigger builds. Leave ALLOWED_CHAT_IDS empty to allow any
+chat the bot is in (NOT recommended for a prod-promotion bot).
+"""
+
+import os
+import json
+import base64
+import hashlib
+import logging
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+from fastapi import FastAPI, Request, BackgroundTasks
+from Crypto.Cipher import AES
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("lark-jenkins-bridge")
+
+# ---------------------------------------------------------------------------
+# Config (all from env / .env)
+# ---------------------------------------------------------------------------
+LARK_BASE = (os.getenv("LARK_OPEN_API_BASE") or "https://open-sg.larksuite.com/open-apis").strip().rstrip("/")
+LARK_APP_ID = os.getenv("LARK_APP_ID", "").strip()
+LARK_APP_SECRET = os.getenv("LARK_APP_SECRET", "").strip()
+LARK_ENCRYPT_KEY = os.getenv("LARK_ENCRYPT_KEY", "").strip()
+LARK_VERIFICATION_TOKEN = os.getenv("LARK_VERIFICATION_TOKEN", "").strip()
+
+JENKINS_URL = (os.getenv("JENKINS_URL") or "").strip().rstrip("/")
+JENKINS_USER = os.getenv("JENKINS_USER", "").strip()
+JENKINS_TOKEN = os.getenv("JENKINS_TOKEN", "").strip()
+JENKINS_JOB = os.getenv("JENKINS_JOB", "lark-ops-promote").strip()
+
+CMD_PREFIX = os.getenv("CMD_PREFIX", "/").strip() or "/"
+
+ALLOWED_CHAT_IDS = {c.strip() for c in (os.getenv("ALLOWED_CHAT_IDS") or "").split(",") if c.strip()}
+ALLOWED_OPEN_IDS = {c.strip() for c in (os.getenv("ALLOWED_OPEN_IDS") or "").split(",") if c.strip()}
+
+# Positional / key=value tokens the chat may set, mapped to real Jenkins param names.
+# First bare positional token (no "=") is treated as the branch -> DEV_BRANCH.
+PARAM_ALIASES = {
+    "branch": "DEV_BRANCH",
+    "dev_branch": "DEV_BRANCH",
+    "prod_branch": "PROD_BRANCH",
+    "tests": "RUN_LIVE_LARK_TESTS",       # tests=off -> false
+    "conflict": "ON_CONFLICT",            # conflict=prefer-dev
+    "strict_lint": "STRICT_LINT",
+    "strict_typecheck": "STRICT_TYPECHECK",
+}
+# Bare defaults applied to every trigger unless overridden from chat.
+DEFAULT_PARAMS = {"DEV_BRANCH": os.getenv("DEFAULT_DEV_BRANCH", "main").strip()}
+
+app = FastAPI(title="lark-jenkins-bridge")
+
+_HTTP = requests.Session()
+_TIMEOUT = (5, 20)
+_token_cache: Dict[str, Any] = {"token": "", "exp": 0}
+
+
+# ---------------------------------------------------------------------------
+# Lark helpers (mirrors lark-ops-ai conventions)
+# ---------------------------------------------------------------------------
+def decrypt_lark_event(encrypted_b64: str, encrypt_key: str) -> Dict[str, Any]:
+    key = hashlib.sha256((encrypt_key or "").encode("utf-8")).digest()
+    raw = base64.b64decode(encrypted_b64)
+    cipher = AES.new(key, AES.MODE_CBC, iv=raw[:16])
+    pt = cipher.decrypt(raw[16:])
+    return json.loads(pt[:-pt[-1]].decode("utf-8"))
+
+
+def get_tenant_token() -> str:
+    """Cached tenant_access_token for this app."""
+    now = int(time.time())
+    if _token_cache["token"] and now < int(_token_cache["exp"]):
+        return str(_token_cache["token"])
+    if not LARK_APP_ID or not LARK_APP_SECRET:
+        log.error("LARK_APP_ID / LARK_APP_SECRET not set")
+        return ""
+    try:
+        r = _HTTP.post(
+            f"{LARK_BASE}/auth/v3/tenant_access_token/internal",
+            json={"app_id": LARK_APP_ID, "app_secret": LARK_APP_SECRET},
+            timeout=_TIMEOUT,
+        )
+        data = r.json() if r.text else {}
+        if data.get("code") != 0:
+            log.error("Tenant token error: %s", data.get("msg"))
+            return ""
+        tok = (data.get("tenant_access_token") or "").strip()
+        _token_cache.update(token=tok, exp=now + int(data.get("expire") or 3600) - 120)
+        return tok
+    except Exception as e:
+        log.error("Tenant token fetch failed: %s", e)
+        return ""
+
+
+def post_text_to_chat(chat_id: str, text: str) -> None:
+    token = get_tenant_token()
+    if not token:
+        log.error("No tenant token; cannot reply to %s", chat_id)
+        return
+    try:
+        r = _HTTP.post(
+            f"{LARK_BASE}/im/v1/messages?receive_id_type=chat_id",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"receive_id": chat_id, "msg_type": "text",
+                  "content": json.dumps({"text": text}, ensure_ascii=False)},
+            timeout=_TIMEOUT,
+        )
+        data = r.json() if r.text else {}
+        if data.get("code") != 0:
+            log.error("post_text_to_chat code=%s msg=%s", data.get("code"), data.get("msg"))
+    except Exception as e:
+        log.error("post_text_to_chat failed: %s", e)
+
+
+_MENTION_RE = re.compile(r"@_(user|all)_\d+|@_all\b")
+
+
+def extract_text(event: Dict[str, Any]) -> str:
+    msg = (event.get("message") or {})
+    if (msg.get("message_type") or msg.get("msg_type")) != "text":
+        return ""
+    try:
+        content = json.loads(msg.get("content") or "{}")
+    except Exception:
+        return ""
+    text = str(content.get("text") or "")
+    return _MENTION_RE.sub("", text).strip()
+
+
+# ---------------------------------------------------------------------------
+# Jenkins helpers
+# ---------------------------------------------------------------------------
+def _jenkins_auth() -> Tuple[str, str]:
+    return (JENKINS_USER, JENKINS_TOKEN)
+
+
+def _jenkins_crumb() -> Dict[str, str]:
+    """Best-effort CSRF crumb. API-token auth usually bypasses CSRF, so ignore failures."""
+    try:
+        r = _HTTP.get(f"{JENKINS_URL}/crumbIssuer/api/json", auth=_jenkins_auth(), timeout=_TIMEOUT)
+        if r.ok:
+            d = r.json()
+            return {d["crumbRequestField"]: d["crumb"]}
+    except Exception:
+        pass
+    return {}
+
+
+def trigger_build(params: Dict[str, str]) -> Tuple[bool, str]:
+    """POST buildWithParameters. Returns (ok, queue_url_or_error)."""
+    if not (JENKINS_URL and JENKINS_USER and JENKINS_TOKEN):
+        return False, "Jenkins is not configured (JENKINS_URL/USER/TOKEN)."
+    url = f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/buildWithParameters"
+    try:
+        r = _HTTP.post(url, params=params, auth=_jenkins_auth(),
+                       headers=_jenkins_crumb(), timeout=_TIMEOUT)
+    except Exception as e:
+        return False, f"Jenkins request failed: {e}"
+    if r.status_code in (200, 201):
+        return True, r.headers.get("Location", "")  # queue item URL
+    return False, f"Jenkins returned HTTP {r.status_code}: {(r.text or '')[:200]}"
+
+
+def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str:
+    """Poll a queue item until Jenkins assigns a build number; return the build URL."""
+    if not queue_url:
+        return f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/"
+    api = queue_url.rstrip("/") + "/api/json"
+    for _ in range(tries):
+        try:
+            r = _HTTP.get(api, auth=_jenkins_auth(), timeout=_TIMEOUT)
+            if r.ok:
+                ex = (r.json() or {}).get("executable") or {}
+                if ex.get("url"):
+                    return str(ex["url"])
+        except Exception:
+            pass
+        time.sleep(delay)
+    return f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/"
+
+
+def last_build_status() -> str:
+    if not (JENKINS_URL and JENKINS_USER and JENKINS_TOKEN):
+        return "Jenkins is not configured."
+    try:
+        r = _HTTP.get(f"{JENKINS_URL}/job/{quote(JENKINS_JOB)}/lastBuild/api/json",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT)
+        if not r.ok:
+            return f"Could not read status (HTTP {r.status_code})."
+        d = r.json()
+        n, building, result = d.get("number"), d.get("building"), d.get("result")
+        state = "🔄 running" if building else {"SUCCESS": "✅ success",
+                                              "FAILURE": "❌ failure",
+                                              "ABORTED": "⏹️ aborted"}.get(result, result or "unknown")
+        return f"Build #{n}: {state}\n{d.get('url', '')}"
+    except Exception as e:
+        return f"Status check failed: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Command parsing
+# ---------------------------------------------------------------------------
+_TRUEISH = {"on": "true", "true": "true", "yes": "true", "1": "true"}
+_FALSEISH = {"off": "false", "false": "false", "no": "false", "0": "false"}
+
+
+def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
+    """Return (action, jenkins_params) or None if not a command for us."""
+    if not text.startswith(CMD_PREFIX):
+        return None
+    body = text[len(CMD_PREFIX):].strip()
+    if not body:
+        return None
+    parts = body.split()
+    action = parts[0].lower()
+    rest = parts[1:]
+
+    if action in ("promote", "build", "jenkins", "deploy"):
+        params = dict(DEFAULT_PARAMS)
+        for tok in rest:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                real = PARAM_ALIASES.get(k.strip().lower())
+                if not real:
+                    continue
+                v = v.strip()
+                if real in ("RUN_LIVE_LARK_TESTS", "STRICT_LINT", "STRICT_TYPECHECK"):
+                    v = _TRUEISH.get(v.lower(), _FALSEISH.get(v.lower(), v))
+                params[real] = v
+            else:
+                params["DEV_BRANCH"] = tok.strip()  # first bare token = branch
+        return ("trigger", params)
+
+    if action == "status":
+        return ("status", {})
+    if action in ("help", "?"):
+        return ("help", {})
+    return None
+
+
+HELP_TEXT = (
+    "🤖 Jenkins bot commands:\n"
+    f"  {CMD_PREFIX}promote [branch] [key=value ...]  — run the pipeline\n"
+    f"  {CMD_PREFIX}status                            — last build result\n"
+    f"  {CMD_PREFIX}help                              — this help\n"
+    "keys: branch, prod_branch, tests=off, conflict=prefer-dev, strict_lint=on, strict_typecheck=on\n"
+    f"e.g.  {CMD_PREFIX}promote main tests=off conflict=prefer-dev"
+)
+
+
+# ---------------------------------------------------------------------------
+# Webhook
+# ---------------------------------------------------------------------------
+def _authorized(chat_id: str, open_id: str) -> bool:
+    if ALLOWED_CHAT_IDS and chat_id not in ALLOWED_CHAT_IDS:
+        return False
+    if ALLOWED_OPEN_IDS and open_id not in ALLOWED_OPEN_IDS:
+        return False
+    return True
+
+
+def _handle_command(action: str, params: Dict[str, str], chat_id: str) -> None:
+    if action == "help":
+        post_text_to_chat(chat_id, HELP_TEXT)
+        return
+    if action == "status":
+        post_text_to_chat(chat_id, last_build_status())
+        return
+    if action == "trigger":
+        summary = " ".join(f"{k}={v}" for k, v in params.items())
+        post_text_to_chat(chat_id, f"🚀 Triggering Jenkins ({summary}) ...")
+        ok, info = trigger_build(params)
+        if not ok:
+            post_text_to_chat(chat_id, f"❌ Could not start build.\n{info}")
+            return
+        build_url = resolve_build_url(info)
+        post_text_to_chat(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.")
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "job": JENKINS_JOB}
+
+
+@app.post("/command")
+async def command(req: Request, background: BackgroundTasks):
+    """
+    Forward endpoint for the co-located dev bot. The dev bot's /lark/webhook
+    detects a "/jenkins" / "/promote" message and POSTs the already-decrypted
+    fields here (over localhost) instead of parsing Jenkins commands itself.
+
+    Body: {"text": "/promote main", "chat_id": "oc_...", "open_id": "ou_..."}
+    """
+    try:
+        data = await req.json()
+    except Exception:
+        return {"code": 400, "msg": "bad request"}
+    text = _MENTION_RE.sub("", data.get("text") or "").strip()
+    chat_id = (data.get("chat_id") or "").strip()
+    open_id = (data.get("open_id") or "").strip()
+    parsed = parse_command(text)
+    if not parsed or not chat_id:
+        return {"code": 0}
+    action, params = parsed
+    if action == "trigger" and not _authorized(chat_id, open_id):
+        post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+        return {"code": 0}
+    background.add_task(_handle_command, action, params, chat_id)
+    return {"code": 0}
+
+
+@app.post("/lark/webhook")
+async def lark_webhook(req: Request, background: BackgroundTasks):
+    try:
+        body = await req.json()
+    except Exception:
+        return {"code": 400, "msg": "bad request"}
+
+    if "encrypt" in body:
+        if not LARK_ENCRYPT_KEY:
+            return {"code": 400, "msg": "encrypted payload but no LARK_ENCRYPT_KEY"}
+        try:
+            body = decrypt_lark_event(body["encrypt"], LARK_ENCRYPT_KEY)
+        except Exception as e:
+            log.error("decrypt failed: %s", e)
+            return {"code": 400, "msg": "decrypt failed"}
+
+    # URL verification handshake (Lark console "Save").
+    if body.get("type") == "url_verification":
+        return {"challenge": body.get("challenge")}
+
+    # Optional verification-token check (schema 1.0 token / 2.0 header.token).
+    if LARK_VERIFICATION_TOKEN:
+        tok = body.get("token") or ((body.get("header") or {}).get("token"))
+        if tok and tok != LARK_VERIFICATION_TOKEN:
+            log.warning("verification token mismatch; ignoring event")
+            return {"code": 0}
+
+    header = body.get("header") or {}
+    event = body.get("event") or {}
+    event_type = header.get("event_type") or body.get("event", {}).get("type") or ""
+
+    if event_type == "im.message.receive_v1":
+        text = extract_text(event)
+        parsed = parse_command(text)
+        if not parsed:
+            return {"code": 0}
+        action, params = parsed
+        msg = event.get("message") or {}
+        chat_id = msg.get("chat_id") or ""
+        sender = ((event.get("sender") or {}).get("sender_id") or {})
+        open_id = sender.get("open_id") or ""
+        if action == "trigger" and not _authorized(chat_id, open_id):
+            post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+            return {"code": 0}
+        background.add_task(_handle_command, action, params, chat_id)
+        return {"code": 0}
+
+    return {"code": 0}
