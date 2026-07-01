@@ -57,6 +57,16 @@ JENKINS_URL = (os.getenv("JENKINS_URL") or "").strip().rstrip("/")
 JENKINS_USER = os.getenv("JENKINS_USER", "").strip()
 JENKINS_TOKEN = os.getenv("JENKINS_TOKEN", "").strip()
 JENKINS_JOB = os.getenv("JENKINS_JOB", "lark-ops-promote").strip()
+# Set JENKINS_VERIFY_SSL=false to skip TLS cert verification when calling Jenkins
+# (e.g. an expired/self-signed cert on an internal box). Only affects Jenkins calls.
+JENKINS_VERIFY_SSL = (os.getenv("JENKINS_VERIFY_SSL", "true").strip().lower()
+                      not in ("false", "0", "no", "off"))
+if not JENKINS_VERIFY_SSL:
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        pass
 
 CMD_PREFIX = os.getenv("CMD_PREFIX", "/").strip() or "/"
 
@@ -177,7 +187,8 @@ def _job_path() -> str:
 def _jenkins_crumb() -> Dict[str, str]:
     """Best-effort CSRF crumb. API-token auth usually bypasses CSRF, so ignore failures."""
     try:
-        r = _HTTP.get(f"{JENKINS_URL}/crumbIssuer/api/json", auth=_jenkins_auth(), timeout=_TIMEOUT)
+        r = _HTTP.get(f"{JENKINS_URL}/crumbIssuer/api/json", auth=_jenkins_auth(),
+                      timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
         if r.ok:
             d = r.json()
             return {d["crumbRequestField"]: d["crumb"]}
@@ -193,7 +204,7 @@ def trigger_build(params: Dict[str, str]) -> Tuple[bool, str]:
     url = f"{JENKINS_URL}/{_job_path()}/buildWithParameters"
     try:
         r = _HTTP.post(url, params=params, auth=_jenkins_auth(),
-                       headers=_jenkins_crumb(), timeout=_TIMEOUT)
+                       headers=_jenkins_crumb(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
     except Exception as e:
         return False, f"Jenkins request failed: {e}"
     if r.status_code in (200, 201):
@@ -208,7 +219,7 @@ def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str
     api = queue_url.rstrip("/") + "/api/json"
     for _ in range(tries):
         try:
-            r = _HTTP.get(api, auth=_jenkins_auth(), timeout=_TIMEOUT)
+            r = _HTTP.get(api, auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
             if r.ok:
                 ex = (r.json() or {}).get("executable") or {}
                 if ex.get("url"):
@@ -224,7 +235,7 @@ def last_build_status() -> str:
         return "Jenkins is not configured."
     try:
         r = _HTTP.get(f"{JENKINS_URL}/{_job_path()}/lastBuild/api/json",
-                      auth=_jenkins_auth(), timeout=_TIMEOUT)
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
         if not r.ok:
             return f"Could not read status (HTTP {r.status_code})."
         d = r.json()
