@@ -33,6 +33,7 @@ import base64
 import hashlib
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
@@ -532,7 +533,31 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
 # The bridge connects OUT to Lark and receives im.message.receive_v1 events.
 # Enable it by setting LARK_WS=1 (default on when app creds exist).
 # ---------------------------------------------------------------------------
+_seen_lock = threading.Lock()
+_seen_ids: List[str] = []
+_seen_set: set = set()
+
+
+def _is_duplicate(message_id: str) -> bool:
+    """True if this message_id was already handled (guards against Lark redelivery)."""
+    if not message_id:
+        return False
+    with _seen_lock:
+        if message_id in _seen_set:
+            return True
+        _seen_set.add(message_id)
+        _seen_ids.append(message_id)
+        if len(_seen_ids) > 1000:  # bound memory
+            for old in _seen_ids[:500]:
+                _seen_set.discard(old)
+            del _seen_ids[:500]
+    return False
+
+
 def _ws_dispatch(text: str, chat_id: str, open_id: str, message_id: str = "") -> None:
+    if _is_duplicate(message_id):
+        log.info("LARK_WS skip duplicate message_id=%s", message_id)
+        return
     text = _MENTION_RE.sub("", text or "").strip()
     parsed = parse_command(text)
     if not parsed or not chat_id:
@@ -572,7 +597,14 @@ def _start_ws_client() -> None:
                 open_id = data.event.sender.sender_id.open_id or ""
             except Exception:
                 pass
-            _ws_dispatch(str(content.get("text") or ""), chat_id, open_id, message_id)
+            # Run the slow work (LLM, Jenkins, replies) in the background so this
+            # handler returns immediately and ACKs the event — otherwise Lark
+            # redelivers after ~1 min and the command runs twice.
+            threading.Thread(
+                target=_ws_dispatch,
+                args=(str(content.get("text") or ""), chat_id, open_id, message_id),
+                daemon=True,
+            ).start()
         except Exception as e:
             log.error("LARK_WS message handler error: %s", e)
 
