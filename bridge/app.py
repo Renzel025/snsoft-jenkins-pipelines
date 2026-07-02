@@ -461,3 +461,69 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
         return {"code": 0}
 
     return {"code": 0}
+
+
+# ---------------------------------------------------------------------------
+# Lark long-connection (WebSocket) — no public webhook needed.
+# The bridge connects OUT to Lark and receives im.message.receive_v1 events.
+# Enable it by setting LARK_WS=1 (default on when app creds exist).
+# ---------------------------------------------------------------------------
+def _ws_dispatch(text: str, chat_id: str, open_id: str) -> None:
+    text = _MENTION_RE.sub("", text or "").strip()
+    parsed = parse_command(text)
+    if not parsed or not chat_id:
+        return
+    action, params = parsed
+    if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
+        post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+        return
+    _handle_command(action, params, chat_id)
+
+
+def _start_ws_client() -> None:
+    if (os.getenv("LARK_WS", "1").strip().lower() in ("0", "false", "no", "off")):
+        return
+    if not (LARK_APP_ID and LARK_APP_SECRET):
+        log.warning("LARK_WS: no app creds; long-connection disabled")
+        return
+    try:
+        import threading
+        import lark_oapi as lark
+    except Exception as e:
+        log.warning("LARK_WS: lark_oapi not installed; long-connection disabled: %s", e)
+        return
+
+    def _on_message(data) -> None:
+        try:
+            msg = data.event.message
+            if (getattr(msg, "message_type", "") or "") != "text":
+                return
+            content = json.loads(getattr(msg, "content", "") or "{}")
+            chat_id = getattr(msg, "chat_id", "") or ""
+            open_id = ""
+            try:
+                open_id = data.event.sender.sender_id.open_id or ""
+            except Exception:
+                pass
+            _ws_dispatch(str(content.get("text") or ""), chat_id, open_id)
+        except Exception as e:
+            log.error("LARK_WS message handler error: %s", e)
+
+    handler = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(_on_message)
+        .build()
+    )
+    # International Lark = larksuite; set LARK_DOMAIN env to override (e.g. Feishu).
+    domain = (os.getenv("LARK_WS_DOMAIN") or "https://open.larksuite.com").strip()
+    client = lark.ws.Client(
+        LARK_APP_ID, LARK_APP_SECRET,
+        event_handler=handler, domain=domain, log_level=lark.LogLevel.INFO,
+    )
+    threading.Thread(target=client.start, daemon=True, name="lark-ws").start()
+    log.info("LARK_WS: long-connection client started (domain=%s)", domain)
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    _start_ws_client()
