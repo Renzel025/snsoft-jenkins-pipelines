@@ -229,8 +229,9 @@ never set DEV_BRANCH to "dev". Only set DEV_BRANCH when the user explicitly name
 git branch; otherwise omit it (the pipeline defaults to main).
 
 Reply with ONLY a compact JSON object (no prose, no code fences) with keys "action",
-"params", and "reply". "reply" is a SHORT, friendly Taglish acknowledgement to send back
-to the user (1 sentence, casual, may emoji). Examples:
+"params", and "reply". "reply" is a SHORT, friendly, 1-sentence acknowledgement to send
+back to the user (casual, may include an emoji). Write "reply" in the SAME language the
+user used (English → English, Taglish → Taglish). Examples:
 "ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"},"reply":"Sige boss, dine-deploy ko na yung main (skip tests) 🚀"}
 "promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"},"reply":"Copy, ipo-promote ko na yung release-2 branch 🚀"}
 "ano na status ng build" -> {"action":"status","params":{},"reply":"Sandali, tse-check ko ang huling build 👀"}
