@@ -369,9 +369,9 @@ def jenkins_input(build_url: str, input_id: str, approve: bool) -> Tuple[bool, s
 
 
 def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "") -> None:
-    msg = {"SUCCESS": "🚀 Tapos na — deployed to prod!",
-           "FAILURE": "❌ Nag-fail ang pipeline.",
-           "ABORTED": "⏹️ Na-abort ang build."}.get(result, f"Result: {result}")
+    msg = {"SUCCESS": "🚀 Done — deployed to prod!",
+           "FAILURE": "❌ Pipeline failed.",
+           "ABORTED": "⏹️ Build aborted."}.get(result, f"Result: {result}")
     _say(chat_id, f"{msg}\n{build_url}", reply_to)
 
 
@@ -384,9 +384,29 @@ def _poll_final(build_url: str, chat_id: str, reply_to: str = "", tries: int = 9
             return
 
 
+def _ensure_build_url(build_url: str) -> str:
+    """If build_url has no build number (resolve fell back to the job URL), get the
+    real build URL from lastBuild — otherwise wfapi/api poll the wrong (job) endpoint."""
+    if re.search(r"/\d+/?$", build_url or ""):
+        return build_url
+    try:
+        r = _HTTP.get(f"{JENKINS_URL}/{_job_path()}/lastBuild/api/json?tree=url",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if r.ok:
+            u = (r.json() or {}).get("url")
+            if u:
+                return _rewrite_to_jenkins_base(u)
+    except Exception:
+        pass
+    return build_url
+
+
 def _monitor_build(build_url: str, chat_id: str, reply_to: str = "") -> None:
     """Poll a build: prompt for approval at the prod gate, and report the final result."""
+    build_url = _ensure_build_url(build_url)
+    log.info("monitor start build_url=%s", build_url)
     gate_notified = False
+    logged_stages = False
     for _ in range(180):  # ~30 min to reach the gate / finish
         time.sleep(10)
         _building, result = _build_state(build_url)
@@ -395,15 +415,19 @@ def _monitor_build(build_url: str, chat_id: str, reply_to: str = "") -> None:
             with _pending_lock:
                 _pending_approvals.pop(chat_id, None)
             return
+        stages = _wfapi_stages(build_url)
+        if stages and not logged_stages:
+            log.info("monitor stages: %s", [(s.get("name"), s.get("status")) for s in stages])
+            logged_stages = True
         if not gate_notified:
-            for st in _wfapi_stages(build_url):
+            for st in stages:
                 if st.get("name") == _GATE_STAGE and (st.get("status") or "").upper() == "PAUSED_PENDING_INPUT":
                     with _pending_lock:
                         _pending_approvals[chat_id] = {"build_url": build_url,
                                                        "input_id": _INPUT_ID, "reply_to": reply_to}
                     _say(chat_id,
-                         "⏸️ Na-deploy na sa dev at pumasa ang tests.\n"
-                         "Deploy to PROD? — i-reply ang \"approve\" para ituloy, o \"reject\" para kanselahin.\n"
+                         "⏸️ Deployed to dev and tests passed.\n"
+                         "Deploy to PROD? — reply \"approve\" to proceed, or \"reject\" to cancel.\n"
                          + build_url, reply_to)
                     gate_notified = True
                     break
@@ -428,13 +452,13 @@ def _maybe_approval(text: str, chat_id: str, open_id: str, reply_to: str = "") -
     with _pending_lock:
         _pending_approvals.pop(chat_id, None)
     if not ok:
-        _say(chat_id, f"❌ Hindi ma-{'approve' if approve else 'reject'}: {err}", reply_to)
+        _say(chat_id, f"❌ Couldn't {'approve' if approve else 'reject'}: {err}", reply_to)
         return True
     if approve:
-        _say(chat_id, "✅ Sige, dine-deploy ko na sa prod 🚀", reply_to)
+        _say(chat_id, "✅ Approved — deploying to prod now 🚀", reply_to)
         threading.Thread(target=_poll_final, args=(pend["build_url"], chat_id, reply_to), daemon=True).start()
     else:
-        _say(chat_id, "⏹️ Ok, kinansela ang prod deploy.", reply_to)
+        _say(chat_id, "⏹️ Cancelled the prod deploy.", reply_to)
     return True
 
 
@@ -522,8 +546,8 @@ def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None,
     if not ok:
         _say(chat_id, f"❌ Could not start build.\n{info}", reply_to)
         return
-    build_url = resolve_build_url(info)
-    _say(chat_id, f"✅ Build started: {build_url}\nI-mo-monitor ko — sasabihan kita pag oras na para i-approve. ⏳", reply_to)
+    build_url = resolve_build_url(info, tries=12, delay=1.5)
+    _say(chat_id, f"✅ Build started: {build_url}\nMonitoring it — I'll ping you when it's ready to approve. ⏳", reply_to)
     threading.Thread(target=_monitor_build, args=(build_url, chat_id, reply_to), daemon=True).start()
 
 
