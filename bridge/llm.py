@@ -216,14 +216,21 @@ def chat(system: str, user: str, max_tokens: int = 512) -> str:
 # ---- Intent parsing ---------------------------------------------------------
 _SYSTEM = """You translate a DevOps chat request into a Jenkins pipeline command.
 Actions:
-- "promote": run the pipeline. Optional params: DEV_BRANCH (git branch, default "main"),
-  RUN_LIVE_LARK_TESTS ("true"/"false"), ON_CONFLICT ("fail"/"prefer-dev"),
-  STRICT_LINT ("true"/"false"), STRICT_TYPECHECK ("true"/"false").
+- "promote": run the pipeline. Optional params: DEV_BRANCH (git branch), RUN_LIVE_LARK_TESTS
+  ("true"/"false"), ON_CONFLICT ("fail"/"prefer-dev"), STRICT_LINT ("true"/"false"),
+  STRICT_TYPECHECK ("true"/"false").
 - "status": report the last build result.
 - "help": show help.
 - "none": the message is NOT a Jenkins/build request.
+
+IMPORTANT about DEV_BRANCH: the only real git branch is "main". The words "dev",
+"development", or "dev environment" refer to the source repo/environment, NOT a branch —
+never set DEV_BRANCH to "dev". Only set DEV_BRANCH when the user explicitly names a real
+git branch; otherwise omit it (the pipeline defaults to main).
+
 Reply with ONLY a compact JSON object, no prose, no code fences. Examples:
-"deploy dev branch but skip tests" -> {"action":"promote","params":{"DEV_BRANCH":"dev","RUN_LIVE_LARK_TESTS":"false"}}
+"ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"}}
+"promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"}}
 "ano na status ng build" -> {"action":"status","params":{}}
 "kumusta" -> {"action":"none","params":{}}"""
 
