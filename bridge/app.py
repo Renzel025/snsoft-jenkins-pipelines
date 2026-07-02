@@ -317,6 +317,128 @@ def last_build_status() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Build monitoring + prod-approval via chat (no manual Jenkins UI).
+# All outbound: the bridge polls Jenkins and proceeds/aborts the input step.
+# ---------------------------------------------------------------------------
+_GATE_STAGE = os.getenv("APPROVAL_STAGE", "Approve prod deploy").strip()
+_INPUT_ID = os.getenv("APPROVAL_INPUT_ID", "PromoteToProd").strip()
+_APPROVE_WORDS = {"approve", "approved", "aprub", "go", "yes", "oo", "sige", "ok",
+                  "okay", "proceed", "deploy", "push", "y"}
+_REJECT_WORDS = {"reject", "rejected", "no", "hindi", "huwag", "wag", "cancel",
+                 "abort", "stop", "n"}
+_pending_lock = threading.Lock()
+_pending_approvals: Dict[str, Dict[str, str]] = {}   # chat_id -> {build_url, input_id, reply_to}
+
+
+def _build_state(build_url: str) -> Tuple[Optional[bool], Optional[str]]:
+    """Return (building, result) for a build."""
+    try:
+        r = _HTTP.get(build_url.rstrip("/") + "/api/json?tree=building,result",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if r.ok:
+            d = r.json()
+            return d.get("building"), d.get("result")
+    except Exception:
+        pass
+    return None, None
+
+
+def _wfapi_stages(build_url: str) -> List[Dict[str, Any]]:
+    try:
+        r = _HTTP.get(build_url.rstrip("/") + "/wfapi/describe",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if r.ok:
+            return (r.json() or {}).get("stages") or []
+    except Exception:
+        pass
+    return []
+
+
+def jenkins_input(build_url: str, input_id: str, approve: bool) -> Tuple[bool, str]:
+    """Proceed (approve) or abort (reject) a pending input step."""
+    verb = "proceedEmpty" if approve else "abort"
+    url = f"{build_url.rstrip('/')}/input/{quote(input_id)}/{verb}"
+    try:
+        r = _HTTP.post(url, auth=_jenkins_auth(), headers=_jenkins_crumb(),
+                       timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+    except Exception as e:
+        return False, str(e)
+    if r.status_code in (200, 201, 302):
+        return True, ""
+    return False, f"HTTP {r.status_code}: {(r.text or '')[:200]}"
+
+
+def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "") -> None:
+    msg = {"SUCCESS": "🚀 Tapos na — deployed to prod!",
+           "FAILURE": "❌ Nag-fail ang pipeline.",
+           "ABORTED": "⏹️ Na-abort ang build."}.get(result, f"Result: {result}")
+    _say(chat_id, f"{msg}\n{build_url}", reply_to)
+
+
+def _poll_final(build_url: str, chat_id: str, reply_to: str = "", tries: int = 90) -> None:
+    for _ in range(tries):
+        time.sleep(10)
+        _building, result = _build_state(build_url)
+        if result:
+            _notify_final(chat_id, result, build_url, reply_to)
+            return
+
+
+def _monitor_build(build_url: str, chat_id: str, reply_to: str = "") -> None:
+    """Poll a build: prompt for approval at the prod gate, and report the final result."""
+    gate_notified = False
+    for _ in range(180):  # ~30 min to reach the gate / finish
+        time.sleep(10)
+        _building, result = _build_state(build_url)
+        if result:
+            _notify_final(chat_id, result, build_url, reply_to)
+            with _pending_lock:
+                _pending_approvals.pop(chat_id, None)
+            return
+        if not gate_notified:
+            for st in _wfapi_stages(build_url):
+                if st.get("name") == _GATE_STAGE and (st.get("status") or "").upper() == "PAUSED_PENDING_INPUT":
+                    with _pending_lock:
+                        _pending_approvals[chat_id] = {"build_url": build_url,
+                                                       "input_id": _INPUT_ID, "reply_to": reply_to}
+                    _say(chat_id,
+                         "⏸️ Na-deploy na sa dev at pumasa ang tests.\n"
+                         "Deploy to PROD? — i-reply ang \"approve\" para ituloy, o \"reject\" para kanselahin.\n"
+                         + build_url, reply_to)
+                    gate_notified = True
+                    break
+    # timed out; leave the pending approval so a later "approve" reply still works.
+
+
+def _maybe_approval(text: str, chat_id: str, open_id: str, reply_to: str = "") -> bool:
+    """If this chat has a pending prod approval and the reply is yes/no, act on it."""
+    with _pending_lock:
+        pend = _pending_approvals.get(chat_id)
+    if not pend:
+        return False
+    words = _MENTION_RE.sub("", text or "").strip().lower().replace("!", " ").replace(".", " ").split()
+    first = words[0] if words else ""
+    if first not in _APPROVE_WORDS and first not in _REJECT_WORDS:
+        return False
+    if not _authorized(chat_id, open_id):
+        _say(chat_id, "⛔ Not authorized to approve/reject.", reply_to)
+        return True
+    approve = first in _APPROVE_WORDS
+    ok, err = jenkins_input(pend["build_url"], pend["input_id"], approve)
+    with _pending_lock:
+        _pending_approvals.pop(chat_id, None)
+    if not ok:
+        _say(chat_id, f"❌ Hindi ma-{'approve' if approve else 'reject'}: {err}", reply_to)
+        return True
+    if approve:
+        _say(chat_id, "✅ Sige, dine-deploy ko na sa prod 🚀", reply_to)
+        threading.Thread(target=_poll_final, args=(pend["build_url"], chat_id, reply_to), daemon=True).start()
+    else:
+        _say(chat_id, "⏹️ Ok, kinansela ang prod deploy.", reply_to)
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Command parsing
 # ---------------------------------------------------------------------------
 _TRUEISH = {"on": "true", "true": "true", "yes": "true", "1": "true"}
@@ -401,7 +523,8 @@ def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None,
         _say(chat_id, f"❌ Could not start build.\n{info}", reply_to)
         return
     build_url = resolve_build_url(info)
-    _say(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.", reply_to)
+    _say(chat_id, f"✅ Build started: {build_url}\nI-mo-monitor ko — sasabihan kita pag oras na para i-approve. ⏳", reply_to)
+    threading.Thread(target=_monitor_build, args=(build_url, chat_id, reply_to), daemon=True).start()
 
 
 def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to: str = "") -> None:
@@ -465,6 +588,8 @@ async def command(req: Request, background: BackgroundTasks):
     chat_id = (data.get("chat_id") or "").strip()
     open_id = (data.get("open_id") or "").strip()
     message_id = (data.get("message_id") or "").strip()
+    if _maybe_approval(text, chat_id, open_id, message_id):
+        return {"code": 0}
     parsed = parse_command(text)
     if not parsed or not chat_id:
         return {"code": 0}
@@ -509,15 +634,17 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
 
     if event_type == "im.message.receive_v1":
         text = extract_text(event)
-        parsed = parse_command(text)
-        if not parsed:
-            return {"code": 0}
-        action, params = parsed
         msg = event.get("message") or {}
         chat_id = msg.get("chat_id") or ""
         message_id = msg.get("message_id") or ""
         sender = ((event.get("sender") or {}).get("sender_id") or {})
         open_id = sender.get("open_id") or ""
+        if _maybe_approval(text, chat_id, open_id, message_id):
+            return {"code": 0}
+        parsed = parse_command(text)
+        if not parsed:
+            return {"code": 0}
+        action, params = parsed
         if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
             _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
             return {"code": 0}
@@ -557,6 +684,8 @@ def _is_duplicate(message_id: str) -> bool:
 def _ws_dispatch(text: str, chat_id: str, open_id: str, message_id: str = "") -> None:
     if _is_duplicate(message_id):
         log.info("LARK_WS skip duplicate message_id=%s", message_id)
+        return
+    if _maybe_approval(text, chat_id, open_id, message_id):
         return
     text = _MENTION_RE.sub("", text or "").strip()
     parsed = parse_command(text)

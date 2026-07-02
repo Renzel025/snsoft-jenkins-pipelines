@@ -172,7 +172,8 @@ pipeline {
         timeout(time: 24, unit: 'HOURS')
       }
       steps {
-        input message: "Dev server deployed. Deploy to PROD?",
+        input id: 'PromoteToProd',
+              message: "Dev server deployed. Deploy to PROD?",
               ok: "Deploy to prod"
       }
     }
