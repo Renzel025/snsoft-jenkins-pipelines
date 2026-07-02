@@ -155,6 +155,57 @@ def post_text_to_chat(chat_id: str, text: str) -> None:
         log.error("post_text_to_chat failed: %s", e)
 
 
+def post_reply_in_thread(message_id: str, text: str) -> None:
+    """Reply to a specific message, inside a thread (im/v1/messages/:id/reply)."""
+    token = get_tenant_token()
+    if not token or not message_id:
+        return
+    try:
+        r = _HTTP.post(
+            f"{LARK_BASE}/im/v1/messages/{quote(message_id, safe='')}/reply",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"content": json.dumps({"text": text}, ensure_ascii=False),
+                  "msg_type": "text", "reply_in_thread": True},
+            timeout=_TIMEOUT,
+        )
+        data = r.json() if r.text else {}
+        if data.get("code") != 0:
+            log.error("reply code=%s msg=%s", data.get("code"), data.get("msg"))
+    except Exception as e:
+        log.error("post_reply_in_thread failed: %s", e)
+
+
+def _say(chat_id: str, text: str, reply_to: str = "") -> None:
+    """Reply in-thread when we know the triggering message; else post to the chat."""
+    if reply_to:
+        post_reply_in_thread(reply_to, text)
+    else:
+        post_text_to_chat(chat_id, text)
+
+
+def post_reaction(message_id: str, emoji: str = "") -> None:
+    """Add an emoji reaction to the user's message (im/v1/messages/:id/reactions).
+    Needs scope im:message.reactions:write_only. emoji_type e.g. OnIt / OK / DONE / THUMBSUP."""
+    if not message_id:
+        return
+    emoji = emoji or (os.getenv("REACT_EMOJI") or "OnIt").strip() or "OnIt"
+    token = get_tenant_token()
+    if not token:
+        return
+    try:
+        r = _HTTP.post(
+            f"{LARK_BASE}/im/v1/messages/{quote(message_id, safe='')}/reactions",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"reaction_type": {"emoji_type": emoji}},
+            timeout=_TIMEOUT,
+        )
+        data = r.json() if r.text else {}
+        if data.get("code") != 0:
+            log.warning("post_reaction code=%s msg=%s", data.get("code"), data.get("msg"))
+    except Exception as e:
+        log.error("post_reaction failed: %s", e)
+
+
 _MENTION_RE = re.compile(r"@_(user|all)_\d+|@_all\b")
 
 
@@ -340,54 +391,55 @@ def _authorized(chat_id: str, open_id: str) -> bool:
     return True
 
 
-def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None) -> None:
+def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None,
+                reply_to: str = "") -> None:
     summary = " ".join(f"{k}={v}" for k, v in params.items())
-    post_text_to_chat(chat_id, ack or f"🚀 Triggering Jenkins ({summary}) ...")
+    _say(chat_id, ack or f"🚀 Triggering Jenkins ({summary}) ...", reply_to)
     ok, info = trigger_build(params)
     if not ok:
-        post_text_to_chat(chat_id, f"❌ Could not start build.\n{info}")
+        _say(chat_id, f"❌ Could not start build.\n{info}", reply_to)
         return
     build_url = resolve_build_url(info)
-    post_text_to_chat(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.")
+    _say(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.", reply_to)
 
 
-def _handle_command(action: str, params: Dict[str, str], chat_id: str) -> None:
+def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to: str = "") -> None:
     if action == "help":
-        post_text_to_chat(chat_id, HELP_TEXT)
+        _say(chat_id, HELP_TEXT, reply_to)
         return
     if action == "status":
-        post_text_to_chat(chat_id, last_build_status())
+        _say(chat_id, last_build_status(), reply_to)
         return
     if action == "trigger":
-        _do_trigger(params, chat_id)
+        _do_trigger(params, chat_id, reply_to=reply_to)
         return
     if action == "llm":
         if not llm.available():
-            post_text_to_chat(chat_id, "🤖 LLM not configured (set CLAUDE_CODE_OAUTH_TOKEN or GROQ_API_KEY).")
+            _say(chat_id, "🤖 LLM not configured (set CLAUDE_CODE_OAUTH_TOKEN or GROQ_API_KEY).", reply_to)
             return
         intent = llm.interpret(params.get("text", "")) or {}
         act = (intent.get("action") or "").strip().lower()
         reply = (intent.get("reply") or "").strip()
         p = intent.get("params") or {}
         if act in ("", "none"):
-            post_text_to_chat(chat_id, reply or "🤔 Hindi ko na-gets bilang Jenkins request. Subukan: 'ideploy mo yung main'.")
+            _say(chat_id, reply or "🤔 Hindi ko na-gets bilang Jenkins request. Subukan: 'ideploy mo yung main'.", reply_to)
             return
         if act == "status":
             if reply:
-                post_text_to_chat(chat_id, reply)
-            post_text_to_chat(chat_id, last_build_status())
+                _say(chat_id, reply, reply_to)
+            _say(chat_id, last_build_status(), reply_to)
             return
         if act == "help":
-            post_text_to_chat(chat_id, reply or HELP_TEXT)
+            _say(chat_id, reply or HELP_TEXT, reply_to)
             return
         if act == "promote":
             jp = dict(DEFAULT_PARAMS)
             for k, v in p.items():
                 if k in _REAL_PARAMS:
                     jp[k] = str(v)
-            _do_trigger(jp, chat_id, ack=reply or None)
+            _do_trigger(jp, chat_id, ack=reply or None, reply_to=reply_to)
             return
-        post_text_to_chat(chat_id, reply or f"🤔 Unknown action: {act}")
+        _say(chat_id, reply or f"🤔 Unknown action: {act}", reply_to)
 
 
 @app.get("/healthz")
@@ -411,14 +463,15 @@ async def command(req: Request, background: BackgroundTasks):
     text = _MENTION_RE.sub("", data.get("text") or "").strip()
     chat_id = (data.get("chat_id") or "").strip()
     open_id = (data.get("open_id") or "").strip()
+    message_id = (data.get("message_id") or "").strip()
     parsed = parse_command(text)
     if not parsed or not chat_id:
         return {"code": 0}
     action, params = parsed
     if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
-        post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+        _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
         return {"code": 0}
-    background.add_task(_handle_command, action, params, chat_id)
+    background.add_task(_handle_command, action, params, chat_id, message_id)
     return {"code": 0}
 
 
@@ -461,12 +514,14 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
         action, params = parsed
         msg = event.get("message") or {}
         chat_id = msg.get("chat_id") or ""
+        message_id = msg.get("message_id") or ""
         sender = ((event.get("sender") or {}).get("sender_id") or {})
         open_id = sender.get("open_id") or ""
         if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
-            post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+            _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
             return {"code": 0}
-        background.add_task(_handle_command, action, params, chat_id)
+        post_reaction(message_id)
+        background.add_task(_handle_command, action, params, chat_id, message_id)
         return {"code": 0}
 
     return {"code": 0}
@@ -477,7 +532,7 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
 # The bridge connects OUT to Lark and receives im.message.receive_v1 events.
 # Enable it by setting LARK_WS=1 (default on when app creds exist).
 # ---------------------------------------------------------------------------
-def _ws_dispatch(text: str, chat_id: str, open_id: str) -> None:
+def _ws_dispatch(text: str, chat_id: str, open_id: str, message_id: str = "") -> None:
     text = _MENTION_RE.sub("", text or "").strip()
     parsed = parse_command(text)
     if not parsed or not chat_id:
@@ -485,9 +540,10 @@ def _ws_dispatch(text: str, chat_id: str, open_id: str) -> None:
     action, params = parsed
     log.info("LARK_WS cmd action=%s chat_id=%s open_id=%s text=%r", action, chat_id, open_id, text)
     if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
-        post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
+        _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
         return
-    _handle_command(action, params, chat_id)
+    post_reaction(message_id)  # 👍 acknowledge the user's message
+    _handle_command(action, params, chat_id, message_id)
 
 
 def _start_ws_client() -> None:
@@ -510,12 +566,13 @@ def _start_ws_client() -> None:
                 return
             content = json.loads(getattr(msg, "content", "") or "{}")
             chat_id = getattr(msg, "chat_id", "") or ""
+            message_id = getattr(msg, "message_id", "") or ""
             open_id = ""
             try:
                 open_id = data.event.sender.sender_id.open_id or ""
             except Exception:
                 pass
-            _ws_dispatch(str(content.get("text") or ""), chat_id, open_id)
+            _ws_dispatch(str(content.get("text") or ""), chat_id, open_id, message_id)
         except Exception as e:
             log.error("LARK_WS message handler error: %s", e)
 
