@@ -35,7 +35,7 @@ import logging
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from fastapi import FastAPI, Request, BackgroundTasks
@@ -186,6 +186,18 @@ def _job_path() -> str:
     return "/".join("job/" + quote(s) for s in segs)
 
 
+def _rewrite_to_jenkins_base(url: str) -> str:
+    """Jenkins builds URLs from its own 'Jenkins URL' config (often the wrong host/scheme).
+    Rewrite them to use our reachable JENKINS_URL so the link the user sees actually works."""
+    try:
+        parts = urlsplit(url)
+        if parts.path:
+            return JENKINS_URL + parts.path
+    except Exception:
+        pass
+    return url
+
+
 def _jenkins_crumb() -> Dict[str, str]:
     """Best-effort CSRF crumb. API-token auth usually bypasses CSRF, so ignore failures."""
     try:
@@ -225,7 +237,7 @@ def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str
             if r.ok:
                 ex = (r.json() or {}).get("executable") or {}
                 if ex.get("url"):
-                    return str(ex["url"])
+                    return _rewrite_to_jenkins_base(str(ex["url"]))
         except Exception:
             pass
         time.sleep(delay)
@@ -245,7 +257,7 @@ def last_build_status() -> str:
         state = "🔄 running" if building else {"SUCCESS": "✅ success",
                                               "FAILURE": "❌ failure",
                                               "ABORTED": "⏹️ aborted"}.get(result, result or "unknown")
-        return f"Build #{n}: {state}\n{d.get('url', '')}"
+        return f"Build #{n}: {state}\n{_rewrite_to_jenkins_base(d.get('url', ''))}"
     except Exception as e:
         return f"Status check failed: {e}"
 
