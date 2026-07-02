@@ -474,6 +474,7 @@ def _ws_dispatch(text: str, chat_id: str, open_id: str) -> None:
     if not parsed or not chat_id:
         return
     action, params = parsed
+    log.info("LARK_WS cmd action=%s chat_id=%s open_id=%s text=%r", action, chat_id, open_id, text)
     if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
         post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
         return
