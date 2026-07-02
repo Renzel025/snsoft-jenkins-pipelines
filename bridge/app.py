@@ -71,6 +71,8 @@ if not JENKINS_VERIFY_SSL:
         pass
 
 CMD_PREFIX = os.getenv("CMD_PREFIX", "/").strip() or "/"
+# Dedicated bot: treat any non-slash message as a natural-language request (→ LLM).
+NL_MODE = (os.getenv("NL_MODE", "1").strip().lower() not in ("0", "false", "no", "off"))
 
 ALLOWED_CHAT_IDS = {c.strip() for c in (os.getenv("ALLOWED_CHAT_IDS") or "").split(",") if c.strip()}
 ALLOWED_OPEN_IDS = {c.strip() for c in (os.getenv("ALLOWED_OPEN_IDS") or "").split(",") if c.strip()}
@@ -271,7 +273,11 @@ _FALSEISH = {"off": "false", "false": "false", "no": "false", "0": "false"}
 
 def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
     """Return (action, jenkins_params) or None if not a command for us."""
+    text = (text or "").strip()
     if not text.startswith(CMD_PREFIX):
+        # Dedicated bot: a plain @mention message ("please deploy main") → LLM interprets.
+        if NL_MODE and text:
+            return ("llm", {"text": text})
         return None
     body = text[len(CMD_PREFIX):].strip()
     if not body:
