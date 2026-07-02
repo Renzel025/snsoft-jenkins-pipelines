@@ -41,6 +41,8 @@ import requests
 from fastapi import FastAPI, Request, BackgroundTasks
 from Crypto.Cipher import AES
 
+import llm  # optional natural-language layer (Claude OAuth / API key / Groq)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("lark-jenkins-bridge")
 
@@ -266,7 +268,7 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
     action = parts[0].lower()
     rest = parts[1:]
 
-    if action in ("promote", "build", "jenkins", "deploy"):
+    if action in ("promote", "build", "deploy"):
         params = dict(DEFAULT_PARAMS)
         for tok in rest:
             if "=" in tok:
@@ -282,6 +284,10 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
                 params["DEV_BRANCH"] = tok.strip()  # first bare token = branch
         return ("trigger", params)
 
+    # Natural language: "/jenkins ideploy mo yung dev skip tests" -> LLM interprets.
+    if action in ("jenkins", "ask"):
+        return ("llm", {"text": " ".join(rest)})
+
     if action == "status":
         return ("status", {})
     if action in ("help", "?"):
@@ -289,13 +295,19 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
     return None
 
 
+_REAL_PARAMS = {"DEV_BRANCH", "PROD_BRANCH", "RUN_LIVE_LARK_TESTS",
+                "ON_CONFLICT", "STRICT_LINT", "STRICT_TYPECHECK"}
+
+
 HELP_TEXT = (
     "🤖 Jenkins bot commands:\n"
     f"  {CMD_PREFIX}promote [branch] [key=value ...]  — run the pipeline\n"
+    f"  {CMD_PREFIX}jenkins <natural language>        — describe it, AI figures it out\n"
     f"  {CMD_PREFIX}status                            — last build result\n"
     f"  {CMD_PREFIX}help                              — this help\n"
     "keys: branch, prod_branch, tests=off, conflict=prefer-dev, strict_lint=on, strict_typecheck=on\n"
-    f"e.g.  {CMD_PREFIX}promote main tests=off conflict=prefer-dev"
+    f"e.g.  {CMD_PREFIX}promote main tests=off conflict=prefer-dev\n"
+    f"e.g.  {CMD_PREFIX}jenkins ideploy mo yung dev pero skip tests"
 )
 
 
@@ -310,6 +322,17 @@ def _authorized(chat_id: str, open_id: str) -> bool:
     return True
 
 
+def _do_trigger(params: Dict[str, str], chat_id: str) -> None:
+    summary = " ".join(f"{k}={v}" for k, v in params.items())
+    post_text_to_chat(chat_id, f"🚀 Triggering Jenkins ({summary}) ...")
+    ok, info = trigger_build(params)
+    if not ok:
+        post_text_to_chat(chat_id, f"❌ Could not start build.\n{info}")
+        return
+    build_url = resolve_build_url(info)
+    post_text_to_chat(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.")
+
+
 def _handle_command(action: str, params: Dict[str, str], chat_id: str) -> None:
     if action == "help":
         post_text_to_chat(chat_id, HELP_TEXT)
@@ -318,14 +341,32 @@ def _handle_command(action: str, params: Dict[str, str], chat_id: str) -> None:
         post_text_to_chat(chat_id, last_build_status())
         return
     if action == "trigger":
-        summary = " ".join(f"{k}={v}" for k, v in params.items())
-        post_text_to_chat(chat_id, f"🚀 Triggering Jenkins ({summary}) ...")
-        ok, info = trigger_build(params)
-        if not ok:
-            post_text_to_chat(chat_id, f"❌ Could not start build.\n{info}")
+        _do_trigger(params, chat_id)
+        return
+    if action == "llm":
+        if not llm.available():
+            post_text_to_chat(chat_id, "🤖 LLM not configured (set CLAUDE_CODE_OAUTH_TOKEN or GROQ_API_KEY).")
             return
-        build_url = resolve_build_url(info)
-        post_text_to_chat(chat_id, f"✅ Build started: {build_url}\nApprove/monitor it there.")
+        intent = llm.interpret(params.get("text", ""))
+        if not intent or intent.get("action") in (None, "", "none"):
+            post_text_to_chat(chat_id, "🤔 Hindi ko na-gets bilang Jenkins request. Subukan: /promote main")
+            return
+        act = intent.get("action")
+        p = intent.get("params") or {}
+        if act == "status":
+            post_text_to_chat(chat_id, last_build_status())
+            return
+        if act == "help":
+            post_text_to_chat(chat_id, HELP_TEXT)
+            return
+        if act == "promote":
+            jp = dict(DEFAULT_PARAMS)
+            for k, v in p.items():
+                if k in _REAL_PARAMS:
+                    jp[k] = str(v)
+            _do_trigger(jp, chat_id)
+            return
+        post_text_to_chat(chat_id, f"🤔 Unknown action from LLM: {act}")
 
 
 @app.get("/healthz")
@@ -353,7 +394,7 @@ async def command(req: Request, background: BackgroundTasks):
     if not parsed or not chat_id:
         return {"code": 0}
     action, params = parsed
-    if action == "trigger" and not _authorized(chat_id, open_id):
+    if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
         post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
         return {"code": 0}
     background.add_task(_handle_command, action, params, chat_id)
@@ -401,7 +442,7 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
         chat_id = msg.get("chat_id") or ""
         sender = ((event.get("sender") or {}).get("sender_id") or {})
         open_id = sender.get("open_id") or ""
-        if action == "trigger" and not _authorized(chat_id, open_id):
+        if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
             post_text_to_chat(chat_id, "⛔ Not authorized to trigger builds from this chat/user.")
             return {"code": 0}
         background.add_task(_handle_command, action, params, chat_id)
