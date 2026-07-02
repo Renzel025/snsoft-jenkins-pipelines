@@ -228,11 +228,13 @@ IMPORTANT about DEV_BRANCH: the only real git branch is "main". The words "dev",
 never set DEV_BRANCH to "dev". Only set DEV_BRANCH when the user explicitly names a real
 git branch; otherwise omit it (the pipeline defaults to main).
 
-Reply with ONLY a compact JSON object, no prose, no code fences. Examples:
-"ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"}}
-"promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"}}
-"ano na status ng build" -> {"action":"status","params":{}}
-"kumusta" -> {"action":"none","params":{}}"""
+Reply with ONLY a compact JSON object (no prose, no code fences) with keys "action",
+"params", and "reply". "reply" is a SHORT, friendly Taglish acknowledgement to send back
+to the user (1 sentence, casual, may emoji). Examples:
+"ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"},"reply":"Sige boss, dine-deploy ko na yung main (skip tests) 🚀"}
+"promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"},"reply":"Copy, ipo-promote ko na yung release-2 branch 🚀"}
+"ano na status ng build" -> {"action":"status","params":{},"reply":"Sandali, tse-check ko ang huling build 👀"}
+"kumusta" -> {"action":"none","params":{},"reply":"Hello! Pang-Jenkins lang ako — sabihin mo kung gusto mong mag-deploy o mag-check ng build 🙂"}"""
 
 
 def interpret(text: str) -> Optional[Dict[str, Any]]:

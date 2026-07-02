@@ -228,7 +228,7 @@ def trigger_build(params: Dict[str, str]) -> Tuple[bool, str]:
     return False, f"Jenkins returned HTTP {r.status_code}: {(r.text or '')[:200]}"
 
 
-def resolve_build_url(queue_url: str, tries: int = 6, delay: float = 2.0) -> str:
+def resolve_build_url(queue_url: str, tries: int = 4, delay: float = 1.2) -> str:
     """Poll a queue item until Jenkins assigns a build number; return the build URL."""
     if not queue_url:
         return f"{JENKINS_URL}/{_job_path()}/"
@@ -340,9 +340,9 @@ def _authorized(chat_id: str, open_id: str) -> bool:
     return True
 
 
-def _do_trigger(params: Dict[str, str], chat_id: str) -> None:
+def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None) -> None:
     summary = " ".join(f"{k}={v}" for k, v in params.items())
-    post_text_to_chat(chat_id, f"🚀 Triggering Jenkins ({summary}) ...")
+    post_text_to_chat(chat_id, ack or f"🚀 Triggering Jenkins ({summary}) ...")
     ok, info = trigger_build(params)
     if not ok:
         post_text_to_chat(chat_id, f"❌ Could not start build.\n{info}")
@@ -365,26 +365,29 @@ def _handle_command(action: str, params: Dict[str, str], chat_id: str) -> None:
         if not llm.available():
             post_text_to_chat(chat_id, "🤖 LLM not configured (set CLAUDE_CODE_OAUTH_TOKEN or GROQ_API_KEY).")
             return
-        intent = llm.interpret(params.get("text", ""))
-        if not intent or intent.get("action") in (None, "", "none"):
-            post_text_to_chat(chat_id, "🤔 Hindi ko na-gets bilang Jenkins request. Subukan: /promote main")
-            return
-        act = intent.get("action")
+        intent = llm.interpret(params.get("text", "")) or {}
+        act = (intent.get("action") or "").strip().lower()
+        reply = (intent.get("reply") or "").strip()
         p = intent.get("params") or {}
+        if act in ("", "none"):
+            post_text_to_chat(chat_id, reply or "🤔 Hindi ko na-gets bilang Jenkins request. Subukan: 'ideploy mo yung main'.")
+            return
         if act == "status":
+            if reply:
+                post_text_to_chat(chat_id, reply)
             post_text_to_chat(chat_id, last_build_status())
             return
         if act == "help":
-            post_text_to_chat(chat_id, HELP_TEXT)
+            post_text_to_chat(chat_id, reply or HELP_TEXT)
             return
         if act == "promote":
             jp = dict(DEFAULT_PARAMS)
             for k, v in p.items():
                 if k in _REAL_PARAMS:
                     jp[k] = str(v)
-            _do_trigger(jp, chat_id)
+            _do_trigger(jp, chat_id, ack=reply or None)
             return
-        post_text_to_chat(chat_id, f"🤔 Unknown action from LLM: {act}")
+        post_text_to_chat(chat_id, reply or f"🤔 Unknown action: {act}")
 
 
 @app.get("/healthz")
