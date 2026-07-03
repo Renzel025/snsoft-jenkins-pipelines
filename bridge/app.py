@@ -207,6 +207,46 @@ def post_reaction(message_id: str, emoji: str = "") -> None:
         log.error("post_reaction failed: %s", e)
 
 
+def _card(title: str, color: str, body: str, buttons=None) -> Dict[str, Any]:
+    elements: List[Dict[str, Any]] = [{"tag": "div", "text": {"tag": "lark_md", "content": body}}]
+    if buttons:
+        elements.append({"tag": "action", "actions": buttons})
+    return {"config": {"wide_screen_mode": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": color},
+            "elements": elements}
+
+
+def post_card(chat_id: str, card: Dict[str, Any], reply_to: str = "") -> bool:
+    """Send an interactive card (in-thread if reply_to given). Returns True on success."""
+    token = get_tenant_token()
+    if not token:
+        return False
+    content = json.dumps(card, ensure_ascii=False)
+    try:
+        if reply_to:
+            r = _HTTP.post(
+                f"{LARK_BASE}/im/v1/messages/{quote(reply_to, safe='')}/reply",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"content": content, "msg_type": "interactive", "reply_in_thread": True},
+                timeout=_TIMEOUT,
+            )
+        else:
+            r = _HTTP.post(
+                f"{LARK_BASE}/im/v1/messages?receive_id_type=chat_id",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"receive_id": chat_id, "msg_type": "interactive", "content": content},
+                timeout=_TIMEOUT,
+            )
+        data = r.json() if r.text else {}
+        if data.get("code") != 0:
+            log.error("post_card code=%s msg=%s", data.get("code"), data.get("msg"))
+            return False
+        return True
+    except Exception as e:
+        log.error("post_card failed: %s", e)
+        return False
+
+
 _MENTION_RE = re.compile(r"@_(user|all)_\d+|@_all\b")
 
 
@@ -404,11 +444,12 @@ def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "")
     msg = {"SUCCESS": "🚀 Done — deployed to prod!",
            "FAILURE": "❌ Pipeline failed.",
            "ABORTED": "⏹️ Build aborted."}.get(result, f"Result: {result}")
-    text = f"{msg}\n{build_url}"
     tail = jenkins_console_tail(build_url)
-    if tail:
-        text += f"\n\n--- last log lines ---\n{tail}"
-    _say(chat_id, text, reply_to)
+    text = f"{msg}\n{build_url}" + (f"\n\n--- last log lines ---\n{tail}" if tail else "")
+    color = {"SUCCESS": "green", "FAILURE": "red", "ABORTED": "grey"}.get(result, "blue")
+    body = build_url + (f"\n\n**last log lines**\n{tail}" if tail else "")
+    if not post_card(chat_id, _card(msg, color, body), reply_to):
+        _say(chat_id, text, reply_to)
 
 
 def _poll_final(build_url: str, chat_id: str, reply_to: str = "", tries: int = 90) -> None:
@@ -418,6 +459,21 @@ def _poll_final(build_url: str, chat_id: str, reply_to: str = "", tries: int = 9
         if result:
             _notify_final(chat_id, result, build_url, reply_to)
             return
+
+
+def _send_approval_prompt(chat_id: str, build_url: str, reply_to: str = "") -> None:
+    base = {"build_url": build_url, "input_id": _INPUT_ID, "chat_id": chat_id, "reply_to": reply_to}
+    buttons = [
+        {"tag": "button", "text": {"tag": "plain_text", "content": "✅ Approve"},
+         "type": "primary", "value": {**base, "act": "approve"}},
+        {"tag": "button", "text": {"tag": "plain_text", "content": "❌ Reject"},
+         "type": "danger", "value": {**base, "act": "reject"}},
+    ]
+    body = (f"Deployed to dev and tests passed.\n**Deploy to PROD?**\n{build_url}\n\n"
+            "_or reply_ `approve` / `reject`")
+    if not post_card(chat_id, _card("⏸️ Approve prod deploy?", "orange", body, buttons), reply_to):
+        _say(chat_id, "⏸️ Deployed to dev and tests passed.\n"
+                      "Deploy to PROD? — reply \"approve\" or \"reject\".\n" + build_url, reply_to)
 
 
 def _ensure_build_url(build_url: str) -> str:
@@ -461,10 +517,7 @@ def _monitor_build(build_url: str, chat_id: str, reply_to: str = "") -> None:
                     with _pending_lock:
                         _pending_approvals[chat_id] = {"build_url": build_url,
                                                        "input_id": _INPUT_ID, "reply_to": reply_to}
-                    _say(chat_id,
-                         "⏸️ Deployed to dev and tests passed.\n"
-                         "Deploy to PROD? — reply \"approve\" to proceed, or \"reject\" to cancel.\n"
-                         + build_url, reply_to)
+                    _send_approval_prompt(chat_id, build_url, reply_to)
                     gate_notified = True
                     break
     # timed out; leave the pending approval so a later "approve" reply still works.
@@ -942,6 +995,50 @@ def _ws_dispatch(text: str, chat_id: str, open_id: str, message_id: str = "") ->
     _handle_command(action, params, chat_id, message_id, open_id)
 
 
+def _on_card_action(data) -> None:
+    """Handle Approve/Reject button clicks from an interactive card."""
+    try:
+        ev = getattr(data, "event", None)
+        action = getattr(ev, "action", None)
+        value = getattr(action, "value", None)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except Exception:
+                value = {}
+        value = value or {}
+        act = value.get("act")
+        if act not in ("approve", "reject"):
+            return
+        build_url = value.get("build_url") or ""
+        input_id = value.get("input_id") or _INPUT_ID
+        chat_id = value.get("chat_id") or ""
+        reply_to = value.get("reply_to") or ""
+        open_id = ""
+        op = getattr(ev, "operator", None)
+        for attr in ("open_id", "union_id", "user_id"):
+            open_id = getattr(op, attr, "") or open_id
+            if open_id:
+                break
+        if not _authorized(chat_id, open_id):
+            _say(chat_id, "⛔ Not authorized to approve/reject.", reply_to)
+            return
+        approve = act == "approve"
+        ok, err = jenkins_input(build_url, input_id, approve)
+        with _pending_lock:
+            _pending_approvals.pop(chat_id, None)
+        if not ok:
+            _say(chat_id, f"❌ Couldn't {act}: {err}", reply_to)
+            return
+        if approve:
+            _say(chat_id, "✅ Approved — deploying to prod now 🚀", reply_to)
+            threading.Thread(target=_poll_final, args=(build_url, chat_id, reply_to), daemon=True).start()
+        else:
+            _say(chat_id, "⏹️ Cancelled the prod deploy.", reply_to)
+    except Exception as e:
+        log.error("card action error: %s", e)
+
+
 def _start_ws_client() -> None:
     if (os.getenv("LARK_WS", "1").strip().lower() in ("0", "false", "no", "off")):
         return
@@ -994,6 +1091,22 @@ def _start_ws_client() -> None:
         _fn = getattr(builder, _m, None)
         if callable(_fn):
             builder = _fn(_noop)
+    # Register the card button (Approve/Reject) handler if the SDK supports it via events.
+    _card_registered = False
+    for _cm in ("register_p2_card_action_trigger", "register_p2_card_action_trigger_v1",
+                "register_p2_application_bot_menu_v6"):
+        _cfn = getattr(builder, _cm, None)
+        if callable(_cfn):
+            try:
+                builder = _cfn(_on_card_action)
+                _card_registered = True
+                log.info("LARK_WS: card action handler registered via %s", _cm)
+                break
+            except Exception:
+                pass
+    if not _card_registered:
+        log.warning("LARK_WS: card-action handler not registered — Approve/Reject buttons may "
+                    "not work via WebSocket; the 'approve'/'reject' text reply still works.")
     handler = builder.build()
     # International Lark = larksuite; set LARK_DOMAIN env to override (e.g. Feishu).
     domain = (os.getenv("LARK_WS_DOMAIN") or "https://open.larksuite.com").strip()
