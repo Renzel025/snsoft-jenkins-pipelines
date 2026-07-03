@@ -510,9 +510,9 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
     """Return (action, jenkins_params) or None if not a command for us."""
     text = (text or "").strip()
     if not text.startswith(CMD_PREFIX):
-        # Dedicated bot: a plain @mention message ("please deploy main") → LLM interprets.
+        # Dedicated bot: a plain @mention message → the Jenkins agent (tools + reasoning).
         if NL_MODE and text:
-            return ("llm", {"text": text})
+            return ("agent", {"text": text})
         return None
     body = text[len(CMD_PREFIX):].strip()
     if not body:
@@ -537,9 +537,9 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
                 params["DEV_BRANCH"] = tok.strip()  # first bare token = branch
         return ("trigger", params)
 
-    # Natural language: "/jenkins ideploy mo yung dev skip tests" -> LLM interprets.
+    # Natural language: "/jenkins how long did build 33 run" -> Jenkins agent.
     if action in ("jenkins", "ask"):
-        return ("llm", {"text": " ".join(rest)})
+        return ("agent", {"text": " ".join(rest)})
 
     if action == "status":
         return ("status", {})
@@ -591,7 +591,11 @@ def _do_trigger(params: Dict[str, str], chat_id: str, ack: Optional[str] = None,
     threading.Thread(target=_monitor_build, args=(build_url, chat_id, reply_to), daemon=True).start()
 
 
-def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to: str = "") -> None:
+def _handle_command(action: str, params: Dict[str, str], chat_id: str,
+                    reply_to: str = "", open_id: str = "") -> None:
+    if action == "agent":
+        _agent_answer(params.get("text", ""), chat_id, reply_to, open_id)
+        return
     if action == "help":
         _say(chat_id, HELP_TEXT, reply_to)
         return
@@ -638,6 +642,158 @@ def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to:
         _say(chat_id, reply or f"🤔 Unknown action: {act}", reply_to)
 
 
+# ---------------------------------------------------------------------------
+# Agentic mode: Claude with Jenkins tools — answers questions AND performs actions.
+# ---------------------------------------------------------------------------
+def _fmt_ms(ms) -> str:
+    try:
+        s = int(ms) / 1000.0
+    except (TypeError, ValueError):
+        return "?"
+    if s < 60:
+        return f"{s:.0f}s"
+    m, sec = divmod(int(s), 60)
+    if m < 60:
+        return f"{m}m {sec}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m"
+
+
+def _build_url_for(ref) -> str:
+    r = str(ref or "last").strip().lstrip("#").lower()
+    if r.isdigit():
+        return f"{JENKINS_URL}/{_job_path()}/{r}"
+    return f"{JENKINS_URL}/{_job_path()}/lastBuild"
+
+
+def _tool_get_build(inp: Dict[str, Any]) -> str:
+    url = _build_url_for(inp.get("build"))
+    try:
+        r = _HTTP.get(url + "/api/json?tree=number,result,building,duration,estimatedDuration,timestamp,url",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if not r.ok:
+            return f"error: HTTP {r.status_code}"
+        d = r.json()
+        dur = (f"running (~{_fmt_ms(d.get('estimatedDuration'))} est)"
+               if d.get("building") else _fmt_ms(d.get("duration")))
+        return json.dumps({"number": d.get("number"), "result": d.get("result"),
+                           "building": d.get("building"), "duration": dur,
+                           "url": _rewrite_to_jenkins_base(d.get("url", ""))})
+    except Exception as e:
+        return f"error: {e}"
+
+
+def _tool_get_stages(inp: Dict[str, Any]) -> str:
+    stages = _wfapi_stages(_build_url_for(inp.get("build")))
+    return json.dumps([{"name": s.get("name"), "status": s.get("status"),
+                        "duration": _fmt_ms(s.get("durationMillis"))} for s in stages])
+
+
+def _tool_get_console(inp: Dict[str, Any]) -> str:
+    return jenkins_console_tail(_build_url_for(inp.get("build")),
+                                lines=int(inp.get("lines") or 40)) or "no logs"
+
+
+def _tool_list_builds(inp: Dict[str, Any]) -> str:
+    count = max(1, min(int(inp.get("count") or 5), 20))
+    try:
+        r = _HTTP.get(f"{JENKINS_URL}/{_job_path()}/api/json?tree=builds[number,result,duration,building]{{0,{count}}}",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if not r.ok:
+            return f"error: HTTP {r.status_code}"
+        builds = (r.json() or {}).get("builds") or []
+        return json.dumps([{"number": b.get("number"), "result": b.get("result"),
+                            "building": b.get("building"), "duration": _fmt_ms(b.get("duration"))}
+                           for b in builds])
+    except Exception as e:
+        return f"error: {e}"
+
+
+def _tool_promote(inp: Dict[str, Any], chat_id: str, reply_to: str, open_id: str) -> str:
+    if not _authorized(chat_id, open_id):
+        return "not authorized to trigger builds from this chat/user"
+    params = dict(DEFAULT_PARAMS)
+    if inp.get("branch"):
+        params["DEV_BRANCH"] = str(inp["branch"])
+    if str(inp.get("tests", "")).lower() in ("off", "false", "no"):
+        params["RUN_LIVE_LARK_TESTS"] = "false"
+    if inp.get("conflict"):
+        params["ON_CONFLICT"] = str(inp["conflict"])
+    ok, info = trigger_build(params)
+    if not ok:
+        return f"failed to trigger: {info}"
+    build_url = resolve_build_url(info, tries=12, delay=1.5)
+    threading.Thread(target=_monitor_build, args=(build_url, chat_id, reply_to), daemon=True).start()
+    return f"triggered; monitoring started; the pipeline will ask for prod approval in chat. url={build_url}"
+
+
+_AGENT_TOOLS = [
+    {"name": "get_build", "description": "Get one build's info: number, result, whether running, duration, url. Use build='last' for the most recent, or a number like '33'.",
+     "input_schema": {"type": "object", "properties": {"build": {"type": "string"}}, "required": ["build"]}},
+    {"name": "get_stages", "description": "Get a build's pipeline stages, each with status and duration.",
+     "input_schema": {"type": "object", "properties": {"build": {"type": "string"}}, "required": ["build"]}},
+    {"name": "get_console", "description": "Get the tail of a build's console log.",
+     "input_schema": {"type": "object", "properties": {"build": {"type": "string"}, "lines": {"type": "integer"}}, "required": ["build"]}},
+    {"name": "list_builds", "description": "List recent builds with number, result, duration.",
+     "input_schema": {"type": "object", "properties": {"count": {"type": "integer"}}}},
+    {"name": "promote", "description": "Trigger the pipeline (test -> dev deploy -> prod approval). Optional: branch (default main), tests ('on'/'off'), conflict ('fail'/'prefer-dev').",
+     "input_schema": {"type": "object", "properties": {"branch": {"type": "string"}, "tests": {"type": "string"}, "conflict": {"type": "string"}}}},
+]
+
+_AGENT_SYSTEM = (
+    "You are the Jenkins ops agent for the pipeline 'DEVOPS_CP/BOT_UPGRADE/p1p0_bot_update' "
+    "(it deploys the lark-ops-ai-dev bot: test -> deploy to dev -> approve -> deploy to prod). "
+    "Use the tools to answer questions and perform actions — never invent data, always call a tool "
+    "to get real values. Build refs may be '#33' or '33'; 'last' means the most recent build. "
+    "Be concise and reply in English. When you trigger a promote, tell the user the pipeline will "
+    "ask for prod approval in chat (reply 'approve'/'reject')."
+)
+
+
+def _run_agent_tool(name: str, inp: Dict[str, Any], chat_id: str, reply_to: str, open_id: str) -> str:
+    try:
+        if name == "get_build":
+            return _tool_get_build(inp)
+        if name == "get_stages":
+            return _tool_get_stages(inp)
+        if name == "get_console":
+            return _tool_get_console(inp)
+        if name == "list_builds":
+            return _tool_list_builds(inp)
+        if name == "promote":
+            return _tool_promote(inp, chat_id, reply_to, open_id)
+    except Exception as e:
+        return f"error running {name}: {e}"
+    return f"unknown tool {name}"
+
+
+def _agent_answer(user_text: str, chat_id: str, reply_to: str = "", open_id: str = "") -> None:
+    if not llm.anthropic_available():
+        _handle_command("llm", {"text": user_text}, chat_id, reply_to)  # simple fallback
+        return
+    messages: List[Dict[str, Any]] = [{"role": "user", "content": user_text}]
+    for _ in range(6):
+        resp = llm.messages_api(messages, system=_AGENT_SYSTEM, tools=_AGENT_TOOLS, max_tokens=1024)
+        if not resp:
+            _say(chat_id, "🤖 Sorry, I hit an error talking to the model.", reply_to)
+            return
+        content = resp.get("content") or []
+        tool_uses = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
+        if resp.get("stop_reason") == "tool_use" and tool_uses:
+            messages.append({"role": "assistant", "content": content})
+            results = []
+            for tu in tool_uses:
+                out = _run_agent_tool(tu.get("name"), tu.get("input") or {}, chat_id, reply_to, open_id)
+                results.append({"type": "tool_result", "tool_use_id": tu.get("id"), "content": out})
+            messages.append({"role": "user", "content": results})
+            continue
+        text = "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text").strip()
+        _say(chat_id, text or "✅ done", reply_to)
+        return
+    _say(chat_id, "🤖 (stopped after too many steps)", reply_to)
+
+
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "job": JENKINS_JOB}
@@ -669,7 +825,7 @@ async def command(req: Request, background: BackgroundTasks):
     if action in ("trigger", "llm") and not _authorized(chat_id, open_id):
         _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
         return {"code": 0}
-    background.add_task(_handle_command, action, params, chat_id, message_id)
+    background.add_task(_handle_command, action, params, chat_id, message_id, open_id)
     return {"code": 0}
 
 
@@ -723,7 +879,7 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
             _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
             return {"code": 0}
         post_reaction(message_id)
-        background.add_task(_handle_command, action, params, chat_id, message_id)
+        background.add_task(_handle_command, action, params, chat_id, message_id, open_id)
         return {"code": 0}
 
     return {"code": 0}
@@ -784,7 +940,7 @@ def _ws_dispatch(text: str, chat_id: str, open_id: str, message_id: str = "") ->
         _say(chat_id, "⛔ Not authorized to trigger builds from this chat/user.", message_id)
         return
     post_reaction(message_id)  # 👍 acknowledge the user's message
-    _handle_command(action, params, chat_id, message_id)
+    _handle_command(action, params, chat_id, message_id, open_id)
 
 
 def _start_ws_client() -> None:

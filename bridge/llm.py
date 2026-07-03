@@ -213,6 +213,53 @@ def chat(system: str, user: str, max_tokens: int = 512) -> str:
     return out or _groq_chat(system, user, max_tokens)  # Groq fallback
 
 
+def anthropic_available() -> bool:
+    bearer, _ = _resolve_bearer()
+    return bool(bearer or (os.getenv("ANTHROPIC_API_KEY") or "").strip())
+
+
+def messages_api(messages, system=None, tools=None, max_tokens=1024):
+    """Raw Claude Messages API call (OAuth or API key) supporting tool use.
+    Returns the parsed JSON response dict, or None on failure."""
+    bearer, _mode = _resolve_bearer()
+    api_key = (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+    headers = {"anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
+    if bearer:
+        headers["authorization"] = f"Bearer {bearer}"
+        headers["anthropic-beta"] = "oauth-2025-04-20,claude-code-20250219"
+        headers["user-agent"] = "claude-cli/2.1.85 (external, lark-jenkins-bridge)"
+        headers["x-app"] = "cli"
+        model = (os.getenv("ANTHROPIC_OAUTH_MODEL") or os.getenv("ANTHROPIC_MODEL")
+                 or _OAUTH_DEFAULT_MODEL).strip()
+        sys_field = [{"type": "text", "text": _CLAUDE_CODE_IDENTITY}]
+        if system:
+            sys_field.append({"type": "text", "text": system})
+    elif api_key:
+        headers["x-api-key"] = api_key
+        model = (os.getenv("ANTHROPIC_MODEL") or _OAUTH_DEFAULT_MODEL).strip()
+        sys_field = system or ""
+    else:
+        return None
+    payload = {"model": model, "max_tokens": max(256, min(int(max_tokens), 4096)),
+               "messages": messages}
+    if sys_field:
+        payload["system"] = sys_field
+    if tools:
+        payload["tools"] = tools
+    try:
+        r = requests.post(ANTHROPIC_MESSAGES_URL, headers=headers, json=payload, timeout=(5, 60))
+    except requests.RequestException as e:
+        log.warning("messages_api failed: %s", e)
+        return None
+    if r.status_code != 200:
+        log.warning("messages_api HTTP %s: %s", r.status_code, (r.text or "")[:400])
+        return None
+    try:
+        return r.json()
+    except ValueError:
+        return None
+
+
 # ---- Intent parsing ---------------------------------------------------------
 _SYSTEM = """You translate a DevOps chat request into a Jenkins pipeline command.
 Actions:
