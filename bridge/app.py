@@ -405,10 +405,9 @@ def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "")
            "FAILURE": "❌ Pipeline failed.",
            "ABORTED": "⏹️ Build aborted."}.get(result, f"Result: {result}")
     text = f"{msg}\n{build_url}"
-    if result == "FAILURE":
-        tail = jenkins_console_tail(build_url)
-        if tail:
-            text += f"\n\n--- last log lines ---\n{tail}"
+    tail = jenkins_console_tail(build_url)
+    if tail:
+        text += f"\n\n--- last log lines ---\n{tail}"
     _say(chat_id, text, reply_to)
 
 
