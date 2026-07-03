@@ -230,12 +230,12 @@ git branch; otherwise omit it (the pipeline defaults to main).
 
 Reply with ONLY a compact JSON object (no prose, no code fences) with keys "action",
 "params", and "reply". "reply" is a SHORT, friendly, 1-sentence acknowledgement to send
-back to the user (casual, may include an emoji). Write "reply" in the SAME language the
-user used (English → English, Taglish → Taglish). Examples:
-"ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"},"reply":"Sige boss, dine-deploy ko na yung main (skip tests) 🚀"}
-"promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"},"reply":"Copy, ipo-promote ko na yung release-2 branch 🚀"}
-"ano na status ng build" -> {"action":"status","params":{},"reply":"Sandali, tse-check ko ang huling build 👀"}
-"kumusta" -> {"action":"none","params":{},"reply":"Hello! Pang-Jenkins lang ako — sabihin mo kung gusto mong mag-deploy o mag-check ng build 🙂"}"""
+back to the user. ALWAYS write "reply" in ENGLISH (may include an emoji), regardless of
+the language the user used. Examples:
+"ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"},"reply":"Got it — kicking off the pipeline on main (tests skipped) 🚀"}
+"promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"},"reply":"On it — promoting the release-2 branch 🚀"}
+"ano na status ng build" -> {"action":"status","params":{},"reply":"Checking the latest build 👀"}
+"kumusta" -> {"action":"none","params":{},"reply":"Hi! I'm the Jenkins bot — just tell me to deploy or check a build 🙂"}"""
 
 
 def interpret(text: str) -> Optional[Dict[str, Any]]:
