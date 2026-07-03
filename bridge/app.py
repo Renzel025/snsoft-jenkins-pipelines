@@ -368,11 +368,36 @@ def jenkins_input(build_url: str, input_id: str, approve: bool) -> Tuple[bool, s
     return False, f"HTTP {r.status_code}: {(r.text or '')[:200]}"
 
 
+def jenkins_console_tail(build_url: str, lines: int = 40, max_chars: int = 2500) -> str:
+    """Last N lines of a build's console log (truncated for chat)."""
+    if not build_url:
+        return ""
+    try:
+        r = _HTTP.get(build_url.rstrip("/") + "/consoleText",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if not r.ok:
+            return ""
+        tail = "\n".join((r.text or "").splitlines()[-lines:])
+        return tail[-max_chars:] if len(tail) > max_chars else tail
+    except Exception:
+        return ""
+
+
+def last_build_console() -> str:
+    tail = jenkins_console_tail(f"{JENKINS_URL}/{_job_path()}/lastBuild/")
+    return tail or "No logs available."
+
+
 def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "") -> None:
     msg = {"SUCCESS": "🚀 Done — deployed to prod!",
            "FAILURE": "❌ Pipeline failed.",
            "ABORTED": "⏹️ Build aborted."}.get(result, f"Result: {result}")
-    _say(chat_id, f"{msg}\n{build_url}", reply_to)
+    text = f"{msg}\n{build_url}"
+    if result == "FAILURE":
+        tail = jenkins_console_tail(build_url)
+        if tail:
+            text += f"\n\n--- last log lines ---\n{tail}"
+    _say(chat_id, text, reply_to)
 
 
 def _poll_final(build_url: str, chat_id: str, reply_to: str = "", tries: int = 90) -> None:
@@ -506,6 +531,8 @@ def parse_command(text: str) -> Optional[Tuple[str, Dict[str, str]]]:
 
     if action == "status":
         return ("status", {})
+    if action in ("logs", "log", "console"):
+        return ("logs", {})
     if action in ("help", "?"):
         return ("help", {})
     return None
@@ -520,6 +547,7 @@ HELP_TEXT = (
     f"  {CMD_PREFIX}promote [branch] [key=value ...]  — run the pipeline\n"
     f"  {CMD_PREFIX}jenkins <natural language>        — describe it, AI figures it out\n"
     f"  {CMD_PREFIX}status                            — last build result\n"
+    f"  {CMD_PREFIX}logs                              — last build console log\n"
     f"  {CMD_PREFIX}help                              — this help\n"
     "keys: branch, prod_branch, tests=off, conflict=prefer-dev, strict_lint=on, strict_typecheck=on\n"
     f"e.g.  {CMD_PREFIX}promote main tests=off conflict=prefer-dev\n"
@@ -558,6 +586,9 @@ def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to:
     if action == "status":
         _say(chat_id, last_build_status(), reply_to)
         return
+    if action == "logs":
+        _say(chat_id, last_build_console(), reply_to)
+        return
     if action == "trigger":
         _do_trigger(params, chat_id, reply_to=reply_to)
         return
@@ -576,6 +607,11 @@ def _handle_command(action: str, params: Dict[str, str], chat_id: str, reply_to:
             if reply:
                 _say(chat_id, reply, reply_to)
             _say(chat_id, last_build_status(), reply_to)
+            return
+        if act == "logs":
+            if reply:
+                _say(chat_id, reply, reply_to)
+            _say(chat_id, last_build_console(), reply_to)
             return
         if act == "help":
             _say(chat_id, reply or HELP_TEXT, reply_to)

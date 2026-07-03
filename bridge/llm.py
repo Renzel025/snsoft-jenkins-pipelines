@@ -220,6 +220,7 @@ Actions:
   ("true"/"false"), ON_CONFLICT ("fail"/"prefer-dev"), STRICT_LINT ("true"/"false"),
   STRICT_TYPECHECK ("true"/"false").
 - "status": report the last build result.
+- "logs": show the console log of the last build.
 - "help": show help.
 - "none": the message is NOT a Jenkins/build request.
 
@@ -235,6 +236,7 @@ the language the user used. Examples:
 "ideploy mo yung dev, skip tests" -> {"action":"promote","params":{"RUN_LIVE_LARK_TESTS":"false"},"reply":"Got it — kicking off the pipeline on main (tests skipped) 🚀"}
 "promote branch release-2" -> {"action":"promote","params":{"DEV_BRANCH":"release-2"},"reply":"On it — promoting the release-2 branch 🚀"}
 "ano na status ng build" -> {"action":"status","params":{},"reply":"Checking the latest build 👀"}
+"show me the logs" -> {"action":"logs","params":{},"reply":"Pulling the latest build logs 📜"}
 "kumusta" -> {"action":"none","params":{},"reply":"Hi! I'm the Jenkins bot — just tell me to deploy or check a build 🙂"}"""
 
 
