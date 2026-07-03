@@ -659,6 +659,8 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
     if event_type == "im.message.receive_v1":
         text = extract_text(event)
         msg = event.get("message") or {}
+        if _is_stale(msg.get("create_time") or "") or _is_duplicate(msg.get("message_id") or ""):
+            return {"code": 0}
         chat_id = msg.get("chat_id") or ""
         message_id = msg.get("message_id") or ""
         sender = ((event.get("sender") or {}).get("sender_id") or {})
@@ -687,6 +689,19 @@ async def lark_webhook(req: Request, background: BackgroundTasks):
 _seen_lock = threading.Lock()
 _seen_ids: List[str] = []
 _seen_set: set = set()
+
+
+_MAX_MSG_AGE = int(os.getenv("MAX_MSG_AGE_SEC", "120"))
+
+
+def _is_stale(create_time_ms: str) -> bool:
+    """True if the message is older than MAX_MSG_AGE — guards against Lark replaying
+    old messages on reconnect/restart (phantom triggers)."""
+    try:
+        ts = int(create_time_ms) / 1000.0
+    except (TypeError, ValueError):
+        return False  # unknown timestamp → don't skip
+    return (time.time() - ts) > _MAX_MSG_AGE
 
 
 def _is_duplicate(message_id: str) -> bool:
@@ -741,6 +756,9 @@ def _start_ws_client() -> None:
         try:
             msg = data.event.message
             if (getattr(msg, "message_type", "") or "") != "text":
+                return
+            if _is_stale(getattr(msg, "create_time", "") or ""):
+                log.info("LARK_WS skip stale message_id=%s", getattr(msg, "message_id", ""))
                 return
             content = json.loads(getattr(msg, "content", "") or "{}")
             chat_id = getattr(msg, "chat_id", "") or ""
