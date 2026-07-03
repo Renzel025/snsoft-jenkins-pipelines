@@ -779,11 +779,19 @@ def _start_ws_client() -> None:
         except Exception as e:
             log.error("LARK_WS message handler error: %s", e)
 
-    handler = (
-        lark.EventDispatcherHandler.builder("", "")
-        .register_p2_im_message_receive_v1(_on_message)
-        .build()
-    )
+    def _noop(_data) -> None:
+        return None
+
+    builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_on_message)
+    # Silence "processor not found" ERRORs for events we receive but don't act on.
+    for _m in ("register_p2_im_message_reaction_created_v1",
+               "register_p2_im_message_reaction_deleted_v1",
+               "register_p2_im_chat_member_bot_added_v1",
+               "register_p2_im_chat_member_bot_deleted_v1"):
+        _fn = getattr(builder, _m, None)
+        if callable(_fn):
+            builder = _fn(_noop)
+    handler = builder.build()
     # International Lark = larksuite; set LARK_DOMAIN env to override (e.g. Feishu).
     domain = (os.getenv("LARK_WS_DOMAIN") or "https://open.larksuite.com").strip()
     client = lark.ws.Client(
