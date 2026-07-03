@@ -798,7 +798,17 @@ def _start_ws_client() -> None:
         LARK_APP_ID, LARK_APP_SECRET,
         event_handler=handler, domain=domain, log_level=lark.LogLevel.INFO,
     )
-    threading.Thread(target=client.start, daemon=True, name="lark-ws").start()
+    def _run() -> None:
+        # Give this thread its own asyncio loop so the ws client doesn't collide
+        # with uvicorn's running loop ("event loop is already running").
+        try:
+            import asyncio
+            asyncio.set_event_loop(asyncio.new_event_loop())
+        except Exception:
+            pass
+        client.start()
+
+    threading.Thread(target=_run, daemon=True, name="lark-ws").start()
     log.info("LARK_WS: long-connection client started (domain=%s)", domain)
 
 
