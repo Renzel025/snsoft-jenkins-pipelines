@@ -388,7 +388,19 @@ def last_build_console() -> str:
     return tail or "No logs available."
 
 
+_notified_lock = threading.Lock()
+_notified_finals: set = set()
+
+
 def _notify_final(chat_id: str, result: str, build_url: str, reply_to: str = "") -> None:
+    # Only announce the final result once per build (monitor + post-approve poller
+    # both watch the same build and would otherwise both post "Done").
+    with _notified_lock:
+        if build_url in _notified_finals:
+            return
+        _notified_finals.add(build_url)
+        if len(_notified_finals) > 500:
+            _notified_finals.clear()
     msg = {"SUCCESS": "🚀 Done — deployed to prod!",
            "FAILURE": "❌ Pipeline failed.",
            "ABORTED": "⏹️ Build aborted."}.get(result, f"Result: {result}")
