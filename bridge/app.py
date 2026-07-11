@@ -369,10 +369,12 @@ def last_build_status() -> str:
 # ---------------------------------------------------------------------------
 _GATE_STAGE = os.getenv("APPROVAL_STAGE", "Approve prod deploy").strip()
 _INPUT_ID = os.getenv("APPROVAL_INPUT_ID", "PromoteToProd").strip()
-_APPROVE_WORDS = {"approve", "approved", "aprub", "go", "yes", "oo", "sige", "ok",
-                  "okay", "proceed", "deploy", "push", "y"}
-_REJECT_WORDS = {"reject", "rejected", "no", "hindi", "huwag", "wag", "cancel",
-                 "abort", "stop", "n"}
+# Approving a PROD deploy must be EXPLICIT. A bare "yes"/"ok"/"oo"/"sige"/"go"/"no"
+# is usually an answer to some OTHER question the bot just asked (e.g. "want to see the
+# stages?") — treating those as approval silently promotes to prod. So only the card
+# buttons or the explicit words below act on the gate; everything else flows to the agent.
+_APPROVE_WORDS = {"approve", "approved", "aprub"}
+_REJECT_WORDS = {"reject", "rejected", "cancel", "abort"}
 _pending_lock = threading.Lock()
 _pending_approvals: Dict[str, Dict[str, str]] = {}   # chat_id -> {build_url, input_id, reply_to}
 
@@ -786,7 +788,7 @@ def _tool_get_build(inp: Dict[str, Any]) -> str:
         d = r.json()
         dur = (f"running (~{_fmt_ms(d.get('estimatedDuration'))} est)"
                if d.get("building") else _fmt_ms(d.get("duration")))
-        commit = _build_commit(d.get("url") or url)
+        commit = _build_commit(_rewrite_to_jenkins_base(d.get("url", "")) or url)
         out = {"number": d.get("number"), "result": d.get("result"),
                "building": d.get("building"), "duration": dur,
                "url": _rewrite_to_jenkins_base(d.get("url", ""))}
