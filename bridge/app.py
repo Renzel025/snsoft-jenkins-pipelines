@@ -71,6 +71,13 @@ if not JENKINS_VERIFY_SSL:
     except Exception:
         pass
 
+# GitHub (read-only) — lets the agent cross-check a build against the SOURCE repo it
+# pulls from (e.g. "is build 73's commit still the dev HEAD?"). Public repo needs no
+# token; set GITHUB_TOKEN only for a private repo or higher rate limits.
+GITHUB_API = (os.getenv("GITHUB_API_BASE") or "https://api.github.com").strip().rstrip("/")
+GITHUB_DEV_REPO = (os.getenv("GITHUB_DEV_REPO") or "Renzel025/lark-ops-ai-dev").strip().strip("/")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+
 CMD_PREFIX = os.getenv("CMD_PREFIX", "/").strip() or "/"
 # Dedicated bot: treat any non-slash message as a natural-language request (→ LLM).
 NL_MODE = (os.getenv("NL_MODE", "1").strip().lower() not in ("0", "false", "no", "off"))
@@ -718,6 +725,57 @@ def _build_url_for(ref) -> str:
     return f"{JENKINS_URL}/{_job_path()}/lastBuild"
 
 
+_COMMIT_UNDER_TEST_RE = re.compile(r"Commit under test:\s*([0-9a-f]{7,40})", re.IGNORECASE)
+
+
+def _build_commit(build_url: str) -> Dict[str, str]:
+    """Real git commit the build TESTED (the dev commit under promotion), authoritative.
+
+    Preference order:
+      1. The pipeline's own console marker `Commit under test: <sha>` (Jenkinsfile
+         Checkout stage) — unambiguous, and unaffected by the later `git fetch prod`
+         / merge in the Promote stage.
+      2. The git plugin's BuildData (lastBuiltRevision) as a fallback.
+
+    Returns {"sha": <full sha>, "branch": <name>} or {}. Never guess a commit — this
+    is the only authoritative source the agent has (an LLM eyeballing the raw console
+    misreads it)."""
+    # 1. Explicit "Commit under test:" marker (near the top of the log, so read full text).
+    try:
+        r = _HTTP.get(build_url.rstrip("/") + "/consoleText",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if r.ok:
+            m = _COMMIT_UNDER_TEST_RE.search(r.text or "")
+            if m:
+                return {"sha": m.group(1), "branch": ""}
+    except Exception:
+        pass
+    # 2. Fallback: git plugin BuildData. Prefer a revision on a dev branch (avoid the
+    #    prod fetch's revision from the Promote stage) but accept the first if unsure.
+    try:
+        r = _HTTP.get(build_url.rstrip("/") +
+                      "/api/json?tree=actions[lastBuiltRevision[SHA1,branch[name]]]",
+                      auth=_jenkins_auth(), timeout=_TIMEOUT, verify=JENKINS_VERIFY_SSL)
+        if r.ok:
+            first: Dict[str, str] = {}
+            for a in (r.json() or {}).get("actions") or []:
+                rev = (a or {}).get("lastBuiltRevision") or {}
+                sha = rev.get("SHA1")
+                if not sha:
+                    continue
+                branches = rev.get("branch") or []
+                name = branches[0].get("name") if branches else ""
+                cand = {"sha": sha, "branch": name or ""}
+                if not first:
+                    first = cand
+                if name and "prod" not in name.lower():
+                    return cand
+            return first
+    except Exception:
+        pass
+    return {}
+
+
 def _tool_get_build(inp: Dict[str, Any]) -> str:
     url = _build_url_for(inp.get("build"))
     try:
@@ -728,11 +786,26 @@ def _tool_get_build(inp: Dict[str, Any]) -> str:
         d = r.json()
         dur = (f"running (~{_fmt_ms(d.get('estimatedDuration'))} est)"
                if d.get("building") else _fmt_ms(d.get("duration")))
-        return json.dumps({"number": d.get("number"), "result": d.get("result"),
-                           "building": d.get("building"), "duration": dur,
-                           "url": _rewrite_to_jenkins_base(d.get("url", ""))})
+        commit = _build_commit(d.get("url") or url)
+        out = {"number": d.get("number"), "result": d.get("result"),
+               "building": d.get("building"), "duration": dur,
+               "url": _rewrite_to_jenkins_base(d.get("url", ""))}
+        if commit.get("sha"):
+            out["commit"] = commit["sha"]
+            out["commit_short"] = commit["sha"][:12]
+            if commit.get("branch"):
+                out["branch"] = commit["branch"]
+        return json.dumps(out)
     except Exception as e:
         return f"error: {e}"
+
+
+def _tool_get_commit(inp: Dict[str, Any]) -> str:
+    commit = _build_commit(_build_url_for(inp.get("build")))
+    if not commit.get("sha"):
+        return "no commit recorded for this build (git plugin data unavailable)"
+    return json.dumps({"commit": commit["sha"], "commit_short": commit["sha"][:12],
+                       "branch": commit.get("branch", "")})
 
 
 def _tool_get_stages(inp: Dict[str, Any]) -> str:
@@ -779,8 +852,59 @@ def _tool_promote(inp: Dict[str, Any], chat_id: str, reply_to: str, open_id: str
     return f"triggered; monitoring started; the pipeline will ask for prod approval in chat. url={build_url}"
 
 
+def _github_get(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Any], str]:
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "lark-jenkins-bridge"}
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    try:
+        r = _HTTP.get(f"{GITHUB_API}/{path.lstrip('/')}", headers=headers,
+                      params=params, timeout=_TIMEOUT)
+    except Exception as e:
+        return None, f"request failed: {e}"
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}: {(r.text or '')[:150]}"
+    try:
+        return r.json(), ""
+    except ValueError:
+        return None, "bad json"
+
+
+def _fmt_gh_commit(c: Dict[str, Any]) -> Dict[str, Any]:
+    commit = c.get("commit") or {}
+    author = commit.get("author") or {}
+    lines = (commit.get("message") or "").strip().splitlines()
+    sha = c.get("sha") or ""
+    return {"sha": sha, "sha_short": sha[:12], "message": lines[0] if lines else "",
+            "author": author.get("name", ""), "date": author.get("date", "")}
+
+
+def _tool_get_repo_head(inp: Dict[str, Any]) -> str:
+    """Latest commit on a branch of the source (dev) repo, straight from GitHub."""
+    branch = str(inp.get("branch") or "main").strip() or "main"
+    data, err = _github_get(f"repos/{GITHUB_DEV_REPO}/commits/{quote(branch, safe='')}")
+    if err or not isinstance(data, dict):
+        return f"error: {err or 'no data'}"
+    return json.dumps({"repo": GITHUB_DEV_REPO, "branch": branch, **_fmt_gh_commit(data)})
+
+
+def _tool_get_repo_commit(inp: Dict[str, Any]) -> str:
+    """Details (message, author, date, files) of one commit in the source (dev) repo."""
+    sha = str(inp.get("sha") or "").strip()
+    if not sha:
+        return "error: need a commit sha"
+    data, err = _github_get(f"repos/{GITHUB_DEV_REPO}/commits/{quote(sha, safe='')}")
+    if err or not isinstance(data, dict):
+        return f"error: {err or 'no data'}"
+    out = _fmt_gh_commit(data)
+    out["repo"] = GITHUB_DEV_REPO
+    out["files_changed"] = [f.get("filename") for f in (data.get("files") or [])][:20]
+    return json.dumps(out)
+
+
 _AGENT_TOOLS = [
-    {"name": "get_build", "description": "Get one build's info: number, result, whether running, duration, url. Use build='last' for the most recent, or a number like '33'.",
+    {"name": "get_build", "description": "Get one build's info: number, result, whether running, duration, url, and the git commit it built (commit/commit_short/branch). Use build='last' for the most recent, or a number like '33'.",
+     "input_schema": {"type": "object", "properties": {"build": {"type": "string"}}, "required": ["build"]}},
+    {"name": "get_commit", "description": "Get the exact git commit SHA (and branch) a build tested/deployed. Use this whenever the user asks which commit a build ran — never guess a SHA.",
      "input_schema": {"type": "object", "properties": {"build": {"type": "string"}}, "required": ["build"]}},
     {"name": "get_stages", "description": "Get a build's pipeline stages, each with status and duration.",
      "input_schema": {"type": "object", "properties": {"build": {"type": "string"}}, "required": ["build"]}},
@@ -788,6 +912,10 @@ _AGENT_TOOLS = [
      "input_schema": {"type": "object", "properties": {"build": {"type": "string"}, "lines": {"type": "integer"}}, "required": ["build"]}},
     {"name": "list_builds", "description": "List recent builds with number, result, duration.",
      "input_schema": {"type": "object", "properties": {"count": {"type": "integer"}}}},
+    {"name": "get_repo_head", "description": "Latest commit on a branch of the SOURCE dev repo (from GitHub, not Jenkins). Use to check the current dev HEAD or whether a build's commit is up to date. Default branch 'main'.",
+     "input_schema": {"type": "object", "properties": {"branch": {"type": "string"}}}},
+    {"name": "get_repo_commit", "description": "Details of one commit in the SOURCE dev repo (message, author, date, files changed). Give the sha.",
+     "input_schema": {"type": "object", "properties": {"sha": {"type": "string"}}, "required": ["sha"]}},
     {"name": "promote", "description": "Trigger the pipeline (test -> dev deploy -> prod approval). Optional: branch (default main), tests ('on'/'off'), conflict ('fail'/'prefer-dev').",
      "input_schema": {"type": "object", "properties": {"branch": {"type": "string"}, "tests": {"type": "string"}, "conflict": {"type": "string"}}}},
 ]
@@ -796,7 +924,13 @@ _AGENT_SYSTEM = (
     "You are the Jenkins ops agent for the pipeline 'DEVOPS_CP/BOT_UPGRADE/p1p0_bot_update' "
     "(it deploys the lark-ops-ai-dev bot: test -> deploy to dev -> approve -> deploy to prod). "
     "Use the tools to answer questions and perform actions — never invent data, always call a tool "
-    "to get real values. Build refs may be '#33' or '33'; 'last' means the most recent build. "
+    "to get real values. NEVER guess or fabricate a git commit SHA: if the user asks which commit a "
+    "build ran, call get_commit (or get_build) and report the exact SHA it returns; if none is "
+    "returned, say the commit isn't recorded — do not make one up. "
+    "You can also read the SOURCE dev repo directly from GitHub: get_repo_head (current "
+    "commit on a dev branch) and get_repo_commit (details of a sha). Use these to compare "
+    "what a build ran vs. the current dev HEAD (e.g. 'build 73 is N commits behind'). "
+    "Build refs may be '#33' or '33'; 'last' means the most recent build. "
     "Be concise and reply in English. When you trigger a promote, tell the user the pipeline will "
     "ask for prod approval in chat (reply 'approve'/'reject')."
 )
@@ -806,12 +940,18 @@ def _run_agent_tool(name: str, inp: Dict[str, Any], chat_id: str, reply_to: str,
     try:
         if name == "get_build":
             return _tool_get_build(inp)
+        if name == "get_commit":
+            return _tool_get_commit(inp)
         if name == "get_stages":
             return _tool_get_stages(inp)
         if name == "get_console":
             return _tool_get_console(inp)
         if name == "list_builds":
             return _tool_list_builds(inp)
+        if name == "get_repo_head":
+            return _tool_get_repo_head(inp)
+        if name == "get_repo_commit":
+            return _tool_get_repo_commit(inp)
         if name == "promote":
             return _tool_promote(inp, chat_id, reply_to, open_id)
     except Exception as e:
