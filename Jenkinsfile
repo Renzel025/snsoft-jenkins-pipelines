@@ -156,9 +156,10 @@ pipeline {
         sshagent(credentials: ['prod-server-ssh']) {
           sh """
             ssh -o StrictHostKeyChecking=no ose@${DEV_SERVER_IP} '
+              set -e
               git config --global --add safe.directory /root/lark-ops-ai-dev
               cd /root/lark-ops-ai-dev
-              git pull
+              git pull --ff-only
               sudo systemctl restart lark-ops-ai
               echo "Dev server deployed successfully"
             '
@@ -183,9 +184,10 @@ pipeline {
         sshagent(credentials: ['prod-server-ssh']) {
           sh """
             ssh -o StrictHostKeyChecking=no ose@${PROD_SERVER_IP} '
+              set -e
               git config --global --add safe.directory /root/lark-ops-ai
               cd /root/lark-ops-ai
-              git pull
+              git pull --ff-only
               sudo systemctl restart lark-ops-ai
               echo "Prod server deployed successfully"
             '

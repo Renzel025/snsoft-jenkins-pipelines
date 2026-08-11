@@ -1,0 +1,4 @@
+# No MCP SDK dependency — the JSON-RPC stdio loop is implemented in server.py,
+# so this runs on the Python 3.9 the bridge/servers already use.
+requests>=2.25.0
+python-dotenv>=0.19.0   # optional; only used to auto-load bridge/.env
